@@ -1,0 +1,146 @@
+name: Build MagicV2Ray v8.0 iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'Main App Bundle ID (Mac dinh: com.custom.magicv2ray)'
+        required: false
+        default: 'com.custom.magicv2ray'
+      app_group_id:
+        description: 'App Group ID (Mac dinh: group.com.custom.magicv2ray)'
+        required: false
+        default: 'group.com.custom.magicv2ray'
+  push:
+    branches: [ main ]
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply custom Bundle ID and App Group ID (if provided)
+        env:
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.custom.magicv2ray' }}
+          APP_GROUP_ID: ${{ github.event.inputs.app_group_id || 'group.com.custom.magicv2ray' }}
+        run: |
+          echo "Using Bundle ID: $BUNDLE_ID"
+          echo "Using App Group: $APP_GROUP_ID"
+          if [ "$BUNDLE_ID" != "com.custom.magicv2ray" ]; then
+            sed -i '' "s/com\.custom\.magicv2ray/${BUNDLE_ID}/g" \
+              ios/project.yml \
+              ios/MagicV2Ray/WebViewController.swift \
+              ios/PacketTunnel/PacketTunnelProvider.swift
+          fi
+          if [ "$APP_GROUP_ID" != "group.com.custom.magicv2ray" ]; then
+            sed -i '' "s/group\.com\.custom\.magicv2ray/${APP_GROUP_ID}/g" \
+              ios/MagicV2Ray/MagicV2Ray.entitlements \
+              ios/PacketTunnel/PacketTunnel.entitlements \
+              ios/MagicV2Ray/WebViewController.swift \
+              ios/PacketTunnel/PacketTunnelProvider.swift
+          fi
+
+      - name: Clone custom Xray-core (huskydg/xhuskydg)
+        run: |
+          if [ ! -f core/xray-core/go.mod ]; then
+            rm -rf core/xray-core
+            mkdir -p core
+            git clone --depth 1 --branch huskydg/xhuskydg \
+              https://github.com/vincentng295/Xray-core.git core/xray-core
+          fi
+
+      - name: Detect Go version from core/xray-core/go.mod
+        id: go_ver
+        run: |
+          WANT_GO=$(sed -n 's/^go \([0-9.]*\).*/\1/p' core/xray-core/go.mod | head -n 1)
+          if [ -z "$WANT_GO" ]; then
+            WANT_GO="1.24"
+          fi
+          LOWEST=$(printf '%s\n1.24\n' "$WANT_GO" | sort -V | head -n 1)
+          if [ "$LOWEST" = "$WANT_GO" ] && [ "$WANT_GO" != "1.24" ]; then
+            WANT_GO="1.24"
+          fi
+          echo "Selected Go version: ${WANT_GO}"
+          echo "version=${WANT_GO}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.go_ver.outputs.version }}
+
+      - name: Install XcodeGen and Gomobile
+        run: |
+          brew install xcodegen
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          export PATH="$HOME/go/bin:$PATH"
+          gomobile init
+
+      - name: Build MagicCore.xcframework (iOS arm64)
+        working-directory: go-bridge
+        run: |
+          export PATH="$HOME/go/bin:$PATH"
+          export GOTOOLCHAIN=auto
+          go mod edit -go="${{ steps.go_ver.outputs.version }}"
+          go mod tidy
+          # IMPORTANT: go get golang.org/x/mobile/bind AFTER go mod tidy so tidy does not strip it
+          go get golang.org/x/mobile/bind@latest
+          mkdir -p ../ios/Frameworks
+          gomobile bind -target=ios -iosversion=15.0 -trimpath \
+            -ldflags="-s -w -buildid= -checklinkname=0" \
+            -o ../ios/Frameworks/MagicCore.xcframework .
+          echo "Generated ObjC header check:"
+          find ../ios/Frameworks/MagicCore.xcframework -name "*.h" -exec head -n 80 {} +
+
+      - name: Ensure iOS AppIcon exists
+        run: |
+          ICON_DIR="ios/MagicV2Ray/Assets.xcassets/AppIcon.appiconset"
+          if [ ! -f "$ICON_DIR/AppIcon-1024.png" ]; then
+            mkdir -p "$ICON_DIR"
+            if [ -f "webroot/apple-touch-icon.png" ]; then
+              sips -z 1024 1024 -s format png "webroot/apple-touch-icon.png" --out "$ICON_DIR/AppIcon-1024.png"
+            fi
+          fi
+
+      - name: Generate Xcode Project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build Unsigned iOS App
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project MagicV2Ray.xcodeproj \
+            -scheme MagicV2Ray \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package Unsigned IPA for UDID Signing
+        working-directory: ios
+        run: |
+          mkdir -p build/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/MagicV2Ray.app build/Payload/
+          cd build
+          zip -qr MagicV2Ray-v8-iOS-Unsigned.ipa Payload
+          ls -lh MagicV2Ray-v8-iOS-Unsigned.ipa
+          echo "Inspecting Payload contents:"
+          unzip -l MagicV2Ray-v8-iOS-Unsigned.ipa | grep -E "PacketTunnel\.appex|index\.html|geoip\.dat|geosite\.dat" | head -n 20
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MagicV2Ray-v8-iOS-Unsigned
+          path: ios/build/MagicV2Ray-v8-iOS-Unsigned.ipa
