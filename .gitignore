@@ -1,0 +1,6 @@
+.DS_Store
+core/xray-core/
+ios/Frameworks/
+ios/MagicV2Ray.xcodeproj/
+ios/build/
+go-bridge/go.sum
