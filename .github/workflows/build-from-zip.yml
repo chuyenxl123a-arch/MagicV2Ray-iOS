@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'May chu build (Chon macos-15-intel neu macos-15 cho lau)'
+        description: 'May chu build (Mac dinh: macos-15-intel)'
         type: choice
         required: false
-        default: 'macos-15'
+        default: 'macos-15-intel'
         options:
-          - macos-15
           - macos-15-intel
+          - macos-15
           - macos-26-intel
       bundle_id:
         description: 'Main App Bundle ID (Mac dinh: com.custom.magicv2ray)'
@@ -23,9 +23,13 @@ on:
   push:
     branches: [ main ]
 
+concurrency:
+  group: build-magicv2ray-ios-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ipa:
-    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 45
 
     steps:
@@ -88,7 +92,7 @@ jobs:
 
       - name: Install XcodeGen and Gomobile
         run: |
-          brew install xcodegen
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
           go install golang.org/x/mobile/cmd/gomobile@latest
           go install golang.org/x/mobile/cmd/gobind@latest
           export PATH="$HOME/go/bin:$PATH"
