@@ -1,17 +1,8 @@
-name: Build MagicV2Ray v8.0 iOS IPA
+name: Build MagicV2Ray v8.0 iOS IPA (Multi-Runner)
 
 on:
   workflow_dispatch:
     inputs:
-      runner:
-        description: 'May chu build (Mac dinh: macos-15 - Apple Silicon co ban & nhanh)'
-        type: choice
-        required: false
-        default: 'macos-15'
-        options:
-          - macos-15
-          - macos-latest
-          - macos-15-intel
       bundle_id:
         description: 'Main App Bundle ID (Mac dinh: com.custom.magicv2ray)'
         required: false
@@ -29,8 +20,17 @@ concurrency:
 
 jobs:
   build-ipa:
-    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
+    name: Build (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - macos-15
+          - macos-15-intel
+          - macos-latest
+          - macos-26-intel
 
     steps:
       - name: Checkout repository
@@ -98,9 +98,9 @@ jobs:
             ~/go/pkg/mod
             ~/go/bin
             ~/Library/Caches/go-build
-          key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_ver.outputs.version }}-${{ hashFiles('MagicV2Ray-iOS-v8.0-GitHub.zip') }}
+          key: go-${{ matrix.runner }}-${{ runner.arch }}-${{ steps.go_ver.outputs.version }}-${{ hashFiles('MagicV2Ray-iOS-v8.0-GitHub.zip') }}
           restore-keys: |
-            go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go_ver.outputs.version }}-
+            go-${{ matrix.runner }}-${{ runner.arch }}-${{ steps.go_ver.outputs.version }}-
 
       - name: Install XcodeGen and Gomobile
         run: |
@@ -161,5 +161,5 @@ jobs:
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MagicV2Ray-v8-iOS-Unsigned
+          name: MagicV2Ray-v8-iOS-Unsigned-${{ matrix.runner }}
           path: work/MagicV2Ray-iOS/ios/build/MagicV2Ray-v8-iOS-Unsigned.ipa
