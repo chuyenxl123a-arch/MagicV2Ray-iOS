@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'May chu build (Mac dinh: macos-15-intel)'
+        description: 'May chu build (Mac dinh: macos-26-intel)'
         type: choice
         required: false
-        default: 'macos-15-intel'
+        default: 'macos-26-intel'
         options:
+          - macos-26-intel
           - macos-15-intel
           - macos-15
-          - macos-26-intel
       bundle_id:
         description: 'Main App Bundle ID (Mac dinh: com.custom.magicv2ray)'
         required: false
@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   build-ipa:
-    runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 45
 
     steps:
