@@ -3,6 +3,15 @@ name: Build MagicV2Ray v8.0 iOS IPA
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: 'May chu build (Chon macos-15-intel neu macos-15 cho lau)'
+        type: choice
+        required: false
+        default: 'macos-15'
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26-intel
       bundle_id:
         description: 'Main App Bundle ID (Mac dinh: com.custom.magicv2ray)'
         required: false
@@ -16,7 +25,7 @@ on:
 
 jobs:
   build-ipa:
-    runs-on: macos-latest
+    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
     timeout-minutes: 45
 
     steps:
