@@ -85,21 +85,20 @@ workflows:
           gomobile bind -target=ios -iosversion=15.0 -trimpath \
             -ldflags="-s -w -buildid= -checklinkname=0" \
             -o ../ios/Frameworks/MagicCore.xcframework .
-      - name: Generate Xcode project and build unsigned IPA
+      - name: Generate Xcode project, audit and build installable IPA
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
           cd work/MagicV2Ray-iOS/ios
 
-          # Va loi thieu tham so closure trong WebViewController.swift (dong 20)
+          # 1. Giu nguyen ban va closure WebViewController.swift (tranh loi status 65)
           python3 -c 'import re,sys; p=sys.argv[1]; s=open(p).read(); s=re.sub(r"loadOrCreateVPNManager\s*\{\s*_\s+in\s*\}", "loadOrCreateVPNManager { _, _ in }", s); open(p,"w").write(s)' MagicV2Ray/WebViewController.swift
-          grep -n "loadOrCreateVPNManager" MagicV2Ray/WebViewController.swift || true
 
-          # Ghim dung ban Tun2SocksKit 5.16.0 da xac nhan bien dich thanh cong
-          sed -i '' -E 's/from:[[:space:]]*['\''"]?2\.6\.0['\''"]?/exactVersion: "5.16.0"/g' project.yml
-          sed -i '' 's/2\.6\.0/5.16.0/g' project.yml
-          grep -n -C 2 -i "Tun2SocksKit" project.yml || true
+          # 2. Ghim dung Tun2SocksKit 5.16.0 (tranh loi checksum 74 va API 65)
+          #    va tat embed: true cho MagicCore.xcframework neu co trong project.yml
+          python3 -c 'import re; p="project.yml"; s=open(p).read(); s=re.sub(r"from:\s*[\x27\"]?2\.6\.0[\x27\"]?", "exactVersion: \"5.16.0\"", s); s=s.replace("2.6.0", "5.16.0"); s=re.sub(r"(-[ \t]+framework:[ \t]+Frameworks/MagicCore\.xcframework[ \t]*\n)([ \t]+embed:[ \t]+true[ \t]*\n)", r"\1        embed: false\n", s); open(p, "w").write(s)'
 
+          # 3. Sinh du an Xcode va bien dich Release chuan iphoneos arm64
           rm -rf MagicV2Ray.xcodeproj build/DerivedData/SourcePackages
           xcodegen generate
           xcodebuild \
@@ -115,11 +114,91 @@ workflows:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
 
-          rm -rf build/Payload
+          # 4. Chuan hoa goi .app de installd tren iPhone cai dat thanh cong sau khi ky UDID
+          rm -rf build/Payload build/MagicV2Ray-v8-iOS-Unsigned.ipa
           mkdir -p build/Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/MagicV2Ray.app build/Payload/
+          APP="build/Payload/MagicV2Ray.app"
+          EXT="$APP/PlugIns/PacketTunnel.appex"
+
+          # Xac nhan du thanh phan goc: App chinh, WebUI v8.0 va PacketTunnel VPN
+          test -f "$APP/MagicV2Ray"
+          test -d "$APP/webroot"
+          test -f "$EXT/PacketTunnel"
+
+          # Go thu vien tinh (ar archive) bi nhung nham vao Frameworks/ (nguyen nhan gay loi khong cai duoc tren iOS)
+          for FW_DIR in "$APP/Frameworks" "$EXT/Frameworks"; do
+            if [ -d "$FW_DIR" ]; then
+              for FW in "$FW_DIR"/*.framework; do
+                [ -d "$FW" ] || continue
+                FW_NAME=$(basename "$FW" .framework)
+                if [ -f "$FW/$FW_NAME" ]; then
+                  FILE_TYPE=$(file -b "$FW/$FW_NAME")
+                  echo "Embedded framework $FW_NAME -> $FILE_TYPE"
+                  if echo "$FILE_TYPE" | grep -qi "ar archive"; then
+                    if ! otool -L "$APP/MagicV2Ray" "$EXT/PacketTunnel" | grep -q "${FW_NAME}.framework"; then
+                      echo "Removing static framework copy $FW (already statically linked into executables)"
+                      rm -rf "$FW"
+                    fi
+                  fi
+                fi
+              done
+              rmdir "$FW_DIR" 2>/dev/null || true
+            fi
+          done
+
+          # Don sach chu ky cu va tep rac he thong
+          find "$APP" \( -name "_CodeSignature" -o -name "embedded.mobileprovision" -o -name ".DS_Store" \) -prune -exec rm -rf {} +
+
+          # Chuan hoa Info.plist cho ca App chinh va PacketTunnel.appex
+          PB="/usr/libexec/PlistBuddy"
+          APP_PLIST="$APP/Info.plist"
+          EXT_PLIST="$EXT/Info.plist"
+
+          ensure_str() {
+            "$PB" -c "Set :$2 $3" "$1" 2>/dev/null || "$PB" -c "Add :$2 string $3" "$1"
+          }
+          ensure_bool() {
+            "$PB" -c "Set :$2 $3" "$1" 2>/dev/null || "$PB" -c "Add :$2 bool $3" "$1"
+          }
+
+          ensure_str "$APP_PLIST" "CFBundleIdentifier" "$BUNDLE_ID"
+          ensure_str "$APP_PLIST" "CFBundleExecutable" "MagicV2Ray"
+          ensure_str "$APP_PLIST" "CFBundlePackageType" "APPL"
+          ensure_str "$APP_PLIST" "MinimumOSVersion" "15.0"
+          ensure_bool "$APP_PLIST" "LSRequiresIPhoneOS" "true"
+          "$PB" -c "Print :CFBundleShortVersionString" "$APP_PLIST" >/dev/null 2>&1 || "$PB" -c "Add :CFBundleShortVersionString string 8.0" "$APP_PLIST"
+          "$PB" -c "Print :CFBundleVersion" "$APP_PLIST" >/dev/null 2>&1 || "$PB" -c "Add :CFBundleVersion string 8" "$APP_PLIST"
+          "$PB" -c "Delete :CFBundleSupportedPlatforms" "$APP_PLIST" 2>/dev/null || true
+          "$PB" -c "Add :CFBundleSupportedPlatforms array" "$APP_PLIST"
+          "$PB" -c "Add :CFBundleSupportedPlatforms:0 string iPhoneOS" "$APP_PLIST"
+          "$PB" -c "Delete :UISupportedDevices" "$APP_PLIST" 2>/dev/null || true
+
+          ensure_str "$EXT_PLIST" "CFBundleIdentifier" "${BUNDLE_ID}.tunnel"
+          ensure_str "$EXT_PLIST" "CFBundleExecutable" "PacketTunnel"
+          ensure_str "$EXT_PLIST" "CFBundlePackageType" "XPC!"
+          ensure_str "$EXT_PLIST" "MinimumOSVersion" "15.0"
+          "$PB" -c "Print :CFBundleShortVersionString" "$EXT_PLIST" >/dev/null 2>&1 || "$PB" -c "Add :CFBundleShortVersionString string 8.0" "$EXT_PLIST"
+          "$PB" -c "Print :CFBundleVersion" "$EXT_PLIST" >/dev/null 2>&1 || "$PB" -c "Add :CFBundleVersion string 8" "$EXT_PLIST"
+          "$PB" -c "Delete :CFBundleSupportedPlatforms" "$EXT_PLIST" 2>/dev/null || true
+          "$PB" -c "Add :CFBundleSupportedPlatforms array" "$EXT_PLIST"
+          "$PB" -c "Add :CFBundleSupportedPlatforms:0 string iPhoneOS" "$EXT_PLIST"
+          "$PB" -c "Delete :UISupportedDevices" "$EXT_PLIST" 2>/dev/null || true
+
+          chmod +x "$APP/MagicV2Ray" "$EXT/PacketTunnel"
+
+          echo "=== Final IPA Integrity Audit ==="
+          file "$APP/MagicV2Ray" "$EXT/PacketTunnel"
+          otool -L "$APP/MagicV2Ray"
+          otool -L "$EXT/PacketTunnel"
+          plutil -p "$APP_PLIST"
+          plutil -p "$EXT_PLIST"
+          ls -la "$APP"
+          ls -la "$APP/PlugIns"
+          if [ -d "$APP/Frameworks" ]; then ls -la "$APP/Frameworks"; else echo "Frameworks dir clean (no static archives)"; fi
+
           cd build
-          zip -qr MagicV2Ray-v8-iOS-Unsigned.ipa Payload
+          zip -qry MagicV2Ray-v8-iOS-Unsigned.ipa Payload
           ls -lh MagicV2Ray-v8-iOS-Unsigned.ipa
     artifacts:
       - work/MagicV2Ray-iOS/ios/build/MagicV2Ray-v8-iOS-Unsigned.ipa
