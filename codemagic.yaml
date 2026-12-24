@@ -91,28 +91,28 @@ workflows:
           export PATH="/opt/homebrew/bin:$PATH"
           cd work/MagicV2Ray-iOS/ios
 
-          # Tu dong do phien ban Tun2SocksKit ton tai tren GitHub va va project.yml
-          TAGS=$(git ls-remote --tags --refs https://github.com/EbrahimTahernejad/Tun2SocksKit.git \
-            | awk -F'/' '{print $NF}' \
-            | sed 's/^v//' \
-            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
-            | sort -V || true)
-          echo "Available Tun2SocksKit tags:"
-          echo "$TAGS"
-          BEST_TAG=$(echo "$TAGS" | grep '^2\.' | tail -n 1 || true)
+          # Tu dong chon ban Tun2SocksKit moi nhat ho tro run(withConfig: .string(content:)) { _ in }
+          BEST_TAG=""
+          for TAG in 5.20.0 5.16.0 4.13.0 3.7.4 3.1.5 3.0.10; do
+            rm -rf /tmp/t2s-check
+            if git clone --quiet --depth 1 --branch "$TAG" https://github.com/EbrahimTahernejad/Tun2SocksKit.git /tmp/t2s-check 2>/dev/null; then
+              if grep -rq "withConfig" /tmp/t2s-check/Sources 2>/dev/null \
+                && grep -rq "string(content:" /tmp/t2s-check/Sources 2>/dev/null \
+                && grep -rq "completionHandler" /tmp/t2s-check/Sources 2>/dev/null; then
+                BEST_TAG="$TAG"
+                echo "Matched compatible Tun2SocksKit tag: ${BEST_TAG}"
+                grep -rn -E "func run|case string|func quit" /tmp/t2s-check/Sources || true
+                break
+              fi
+            fi
+          done
+          rm -rf /tmp/t2s-check
           if [ -z "$BEST_TAG" ]; then
-            BEST_TAG=$(echo "$TAGS" | tail -n 1 || true)
+            BEST_TAG="5.20.0"
+            echo "Fallback to Tun2SocksKit tag: ${BEST_TAG}"
           fi
-          if [ -n "$BEST_TAG" ]; then
-            echo "Patching Tun2SocksKit version 2.6.0 -> ${BEST_TAG} in project.yml"
-            sed -i '' "s/2\.6\.0/${BEST_TAG}/g" project.yml
-          else
-            DEFAULT_BRANCH=$(git ls-remote --symref https://github.com/EbrahimTahernejad/Tun2SocksKit.git HEAD \
-              | awk '/^ref:/ {sub("refs/heads/", "", $2); print $2}' | head -n 1 || true)
-            DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
-            echo "No semver tags found; patching Tun2SocksKit to branch: ${DEFAULT_BRANCH}"
-            sed -i '' -E "s/(from|minVersion|majorVersion|exactVersion):[[:space:]]*['\"]?2\.6\.0['\"]?/branch: ${DEFAULT_BRANCH}/g" project.yml
-          fi
+          echo "Patching Tun2SocksKit version 2.6.0 -> ${BEST_TAG} in project.yml"
+          sed -i '' "s/2\.6\.0/${BEST_TAG}/g" project.yml
           grep -n -C 3 -i "Tun2SocksKit" project.yml || true
 
           rm -rf MagicV2Ray.xcodeproj
