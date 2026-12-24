@@ -91,62 +91,17 @@ workflows:
           export PATH="/opt/homebrew/bin:$PATH"
           cd work/MagicV2Ray-iOS/ios
 
-          cp project.yml project.yml.orig
-          MATCHED_TAG=""
+          # Va loi thieu tham so closure trong WebViewController.swift (dong 20)
+          python3 -c 'import re,sys; p=sys.argv[1]; s=open(p).read(); s=re.sub(r"loadOrCreateVPNManager\s*\{\s*_\s+in\s*\}", "loadOrCreateVPNManager { _, _ in }", s); open(p,"w").write(s)' MagicV2Ray/WebViewController.swift
+          grep -n "loadOrCreateVPNManager" MagicV2Ray/WebViewController.swift || true
 
-          # Bo qua 5.20.0 (bi lech checksum HevSocks5Tunnel), thu cac ban on dinh khac
-          for TAG in 5.16.0 5.15.0 5.14.4 5.14.3 5.14.1 5.14.0 5.13.0 4.13.0 4.11.0 3.7.4 3.1.5; do
-            echo "=== Testing Tun2SocksKit ${TAG} ==="
-            rm -rf /tmp/t2s-check
-            if ! git clone --quiet --depth 1 --branch "$TAG" https://github.com/EbrahimTahernejad/Tun2SocksKit.git /tmp/t2s-check 2>/dev/null; then
-              continue
-            fi
-            if ! grep -rq "withConfig" /tmp/t2s-check/Sources 2>/dev/null \
-              || ! grep -rq "string(content:" /tmp/t2s-check/Sources 2>/dev/null; then
-              echo "Skip ${TAG}: incompatible API"
-              continue
-            fi
+          # Ghim dung ban Tun2SocksKit 5.16.0 da xac nhan bien dich thanh cong
+          sed -i '' -E 's/from:[[:space:]]*['\''"]?2\.6\.0['\''"]?/exactVersion: "5.16.0"/g' project.yml
+          sed -i '' 's/2\.6\.0/5.16.0/g' project.yml
+          grep -n -C 2 -i "Tun2SocksKit" project.yml || true
 
-            cp project.yml.orig project.yml
-            sed -i '' -E "s/from:[[:space:]]*['\"]?2\.6\.0['\"]?/exactVersion: \"${TAG}\"/g" project.yml
-            sed -i '' "s/2\.6\.0/${TAG}/g" project.yml
-            rm -rf MagicV2Ray.xcodeproj build/DerivedData/SourcePackages
-            xcodegen generate
-
-            if xcodebuild -resolvePackageDependencies \
-              -project MagicV2Ray.xcodeproj \
-              -scheme MagicV2Ray \
-              -derivedDataPath build/DerivedData; then
-              MATCHED_TAG="$TAG"
-              echo "Resolved Tun2SocksKit ${MATCHED_TAG} successfully!"
-              break
-            else
-              echo "Checksum or resolve failed for ${TAG}, trying next..."
-            fi
-          done
-          rm -rf /tmp/t2s-check
-
-          # Du phong: neu cac tag remote deu lech checksum, dung ban 5.20.0 cuc bo da cap nhat dung SHA-256
-          if [ -z "$MATCHED_TAG" ]; then
-            echo "=== Falling back to local Tun2SocksKit 5.20.0 with verified checksum ==="
-            rm -rf Vendor/Tun2SocksKit /tmp/hev.zip
-            mkdir -p Vendor
-            git clone --depth 1 --branch 5.20.0 https://github.com/EbrahimTahernejad/Tun2SocksKit.git Vendor/Tun2SocksKit
-            PKG_SWIFT="Vendor/Tun2SocksKit/Package.swift"
-            BIN_URL=$(python3 -c 'import re,sys; s=open(sys.argv[1]).read(); m=re.search(r"url:\s*\"([^\"]+)\"", s); print(m.group(1) if m else "")' "$PKG_SWIFT")
-            echo "Downloading binary from: $BIN_URL"
-            curl -fsSL "$BIN_URL" -o /tmp/hev.zip
-            unzip -l /tmp/hev.zip | grep -q "HevSocks5Tunnel.xcframework"
-            REAL_SHA=$(shasum -a 256 /tmp/hev.zip | awk '{print $1}')
-            echo "Verified zip! Updating Package.swift checksum -> $REAL_SHA"
-            python3 -c 'import re,sys; p,sha=sys.argv[1],sys.argv[2]; s=open(p).read(); s=re.sub(r"checksum:\s*\"[0-9a-fA-F]+\"", f"checksum: \"{sha}\"", s, count=1); open(p,"w").write(s)' "$PKG_SWIFT" "$REAL_SHA"
-            cp project.yml.orig project.yml
-            python3 -c 'import re,sys; p=sys.argv[1]; s=open(p).read(); s=re.sub(r"(Tun2SocksKit:\s*\n)(?:\s+url:.*\n)(?:\s+from:.*\n)", r"\1    path: Vendor/Tun2SocksKit\n", s); open(p,"w").write(s)' project.yml
-            grep -n -C 3 -i "Tun2SocksKit" project.yml || true
-            rm -rf MagicV2Ray.xcodeproj build/DerivedData/SourcePackages
-            xcodegen generate
-          fi
-
+          rm -rf MagicV2Ray.xcodeproj build/DerivedData/SourcePackages
+          xcodegen generate
           xcodebuild \
             -project MagicV2Ray.xcodeproj \
             -scheme MagicV2Ray \
@@ -159,6 +114,8 @@ workflows:
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
+
+          rm -rf build/Payload
           mkdir -p build/Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/MagicV2Ray.app build/Payload/
           cd build
