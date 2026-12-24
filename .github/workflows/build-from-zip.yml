@@ -1,8 +1,20 @@
-name: Build MagicV2Ray v8.0 iOS IPA (Multi-Runner)
+name: Build MagicV2Ray v8.0 iOS IPA (Hybrid)
 
 on:
+  # Chi mo 2 dong schedule ben duoi neu muon tu dong canh gio thap diem (03:00 sang gio VN = 20:00 UTC)
+  # schedule:
+  #   - cron: '0 20 * * *'
   workflow_dispatch:
     inputs:
+      runner:
+        description: 'May chu macOS cho tang bien dich Xcode'
+        type: choice
+        required: false
+        default: 'macos-15'
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-latest
       bundle_id:
         description: 'Main App Bundle ID (Mac dinh: com.custom.magicv2ray)'
         required: false
@@ -14,23 +26,21 @@ on:
   push:
     branches: [ main ]
 
+permissions:
+  contents: write
+
 concurrency:
   group: build-magicv2ray-ios-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-ipa:
-    name: Build (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        runner:
-          - macos-15
-          - macos-15-intel
-          - macos-latest
-          - macos-26-intel
+  # Tang 1: Chay tren ubuntu-latest (khong bao gio nghen) de chuan bi toan bo ma nguon
+  prepare-source:
+    name: Prepare Source (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      go_version: ${{ steps.go_ver.outputs.version }}
 
     steps:
       - name: Checkout repository
@@ -42,22 +52,22 @@ jobs:
           unzip -qo MagicV2Ray-iOS-v8.0-GitHub.zip -d work
           ls -la work/MagicV2Ray-iOS
 
-      - name: Apply custom Bundle ID and App Group ID (if provided)
+      - name: Apply custom Bundle ID and App Group ID
         working-directory: work/MagicV2Ray-iOS
         env:
-          BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.custom.magicv2ray' }}
-          APP_GROUP_ID: ${{ github.event.inputs.app_group_id || 'group.com.custom.magicv2ray' }}
+          BUNDLE_ID: ${{ inputs.bundle_id || 'com.custom.magicv2ray' }}
+          APP_GROUP_ID: ${{ inputs.app_group_id || 'group.com.custom.magicv2ray' }}
         run: |
           echo "Using Bundle ID: $BUNDLE_ID"
           echo "Using App Group: $APP_GROUP_ID"
           if [ "$BUNDLE_ID" != "com.custom.magicv2ray" ]; then
-            sed -i '' "s/com\.custom\.magicv2ray/${BUNDLE_ID}/g" \
+            sed -i "s/com\.custom\.magicv2ray/${BUNDLE_ID}/g" \
               ios/project.yml \
               ios/MagicV2Ray/WebViewController.swift \
               ios/PacketTunnel/PacketTunnelProvider.swift
           fi
           if [ "$APP_GROUP_ID" != "group.com.custom.magicv2ray" ]; then
-            sed -i '' "s/group\.com\.custom\.magicv2ray/${APP_GROUP_ID}/g" \
+            sed -i "s/group\.com\.custom\.magicv2ray/${APP_GROUP_ID}/g" \
               ios/MagicV2Ray/MagicV2Ray.entitlements \
               ios/PacketTunnel/PacketTunnel.entitlements \
               ios/MagicV2Ray/WebViewController.swift \
@@ -71,6 +81,7 @@ jobs:
           mkdir -p core
           git clone --depth 1 --branch huskydg/xhuskydg \
             https://github.com/vincentng295/Xray-core.git core/xray-core
+          rm -rf core/xray-core/.git
 
       - name: Detect Go version from core/xray-core/go.mod
         id: go_ver
@@ -85,22 +96,57 @@ jobs:
           echo "Selected Go version: ${WANT_GO}"
           echo "version=${WANT_GO}" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Go
+      - name: Set up Go on Linux to pre-sync go.mod
         uses: actions/setup-go@v5
         with:
           go-version: ${{ steps.go_ver.outputs.version }}
           cache: false
 
-      - name: Cache Go modules and tools
+      - name: Pre-sync Go modules
+        working-directory: work/MagicV2Ray-iOS/go-bridge
+        run: |
+          export GOTOOLCHAIN=auto
+          go mod edit -go="${{ steps.go_ver.outputs.version }}"
+          go mod tidy
+          go get golang.org/x/mobile/bind@latest
+
+      - name: Upload prepared source for macOS build
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-source
+          path: work/MagicV2Ray-iOS
+          retention-days: 1
+
+  # Tang 2: Chi chay cac buoc bat buoc cua Apple SDK tren macOS
+  build-ipa:
+    name: Compile iOS IPA (${{ inputs.runner || 'macos-15' }})
+    needs: prepare-source
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 35
+
+    steps:
+      - name: Download prepared source
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-source
+          path: work/MagicV2Ray-iOS
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ needs.prepare-source.outputs.go_version }}
+          cache: false
+
+      - name: Cache Go modules and gomobile tools
         uses: actions/cache@v4
         with:
           path: |
             ~/go/pkg/mod
             ~/go/bin
             ~/Library/Caches/go-build
-          key: go-${{ matrix.runner }}-${{ runner.arch }}-${{ steps.go_ver.outputs.version }}-${{ hashFiles('MagicV2Ray-iOS-v8.0-GitHub.zip') }}
+          key: go-${{ inputs.runner || 'macos-15' }}-${{ runner.arch }}-${{ needs.prepare-source.outputs.go_version }}-${{ hashFiles('work/MagicV2Ray-iOS/go-bridge/go.sum') }}
           restore-keys: |
-            go-${{ matrix.runner }}-${{ runner.arch }}-${{ steps.go_ver.outputs.version }}-
+            go-${{ inputs.runner || 'macos-15' }}-${{ runner.arch }}-${{ needs.prepare-source.outputs.go_version }}-
 
       - name: Install XcodeGen and Gomobile
         run: |
@@ -121,21 +167,16 @@ jobs:
         run: |
           export PATH="$HOME/go/bin:$PATH"
           export GOTOOLCHAIN=auto
-          go mod edit -go="${{ steps.go_ver.outputs.version }}"
-          go mod tidy
           go get golang.org/x/mobile/bind@latest
           mkdir -p ../ios/Frameworks
           gomobile bind -target=ios -iosversion=15.0 -trimpath \
             -ldflags="-s -w -buildid= -checklinkname=0" \
             -o ../ios/Frameworks/MagicCore.xcframework .
 
-      - name: Generate Xcode Project
-        working-directory: work/MagicV2Ray-iOS/ios
-        run: xcodegen generate
-
-      - name: Build Unsigned iOS App
+      - name: Generate Xcode Project and Build Unsigned IPA
         working-directory: work/MagicV2Ray-iOS/ios
         run: |
+          xcodegen generate
           xcodebuild \
             -project MagicV2Ray.xcodeproj \
             -scheme MagicV2Ray \
@@ -148,10 +189,6 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
-
-      - name: Package Unsigned IPA for UDID Signing
-        working-directory: work/MagicV2Ray-iOS/ios
-        run: |
           mkdir -p build/Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/MagicV2Ray.app build/Payload/
           cd build
@@ -161,5 +198,22 @@ jobs:
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MagicV2Ray-v8-iOS-Unsigned-${{ matrix.runner }}
+          name: MagicV2Ray-v8-iOS-Unsigned
           path: work/MagicV2Ray-iOS/ios/build/MagicV2Ray-v8-iOS-Unsigned.ipa
+
+      - name: Publish IPA directly to GitHub Releases
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v8.0-ios-latest"
+          IPA="work/MagicV2Ray-iOS/ios/build/MagicV2Ray-v8-iOS-Unsigned.ipa"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" -R "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" "$IPA" \
+              -R "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "Magic V2Ray v8.0 iOS (Unsigned IPA)" \
+              --notes "Unsigned IPA for UDID signing (ESign / Feather / Sideloadly)."
+          fi
