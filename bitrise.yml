@@ -1,0 +1,98 @@
+format_version: '13'
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+project_type: ios
+
+app:
+  envs:
+    - BUNDLE_ID: com.custom.magicv2ray
+    - APP_GROUP_ID: group.com.custom.magicv2ray
+
+workflows:
+  build-magicv2ray-ios:
+    title: Build MagicV2Ray v8.0 iOS IPA
+    steps:
+      - git-clone@8: {}
+      - script@1:
+          title: Extract, build MagicCore.xcframework and Unsigned IPA
+          inputs:
+            - content: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                export PATH="/opt/homebrew/bin:$PATH"
+
+                rm -rf work
+                unzip -qo MagicV2Ray-iOS-v8.0-GitHub.zip -d work
+                cd work/MagicV2Ray-iOS
+
+                if [ "$BUNDLE_ID" != "com.custom.magicv2ray" ]; then
+                  sed -i '' "s/com\.custom\.magicv2ray/${BUNDLE_ID}/g" \
+                    ios/project.yml \
+                    ios/MagicV2Ray/WebViewController.swift \
+                    ios/PacketTunnel/PacketTunnelProvider.swift
+                fi
+                if [ "$APP_GROUP_ID" != "group.com.custom.magicv2ray" ]; then
+                  sed -i '' "s/group\.com\.custom\.magicv2ray/${APP_GROUP_ID}/g" \
+                    ios/MagicV2Ray/MagicV2Ray.entitlements \
+                    ios/PacketTunnel/PacketTunnel.entitlements \
+                    ios/MagicV2Ray/WebViewController.swift \
+                    ios/PacketTunnel/PacketTunnelProvider.swift
+                fi
+
+                rm -rf core/xray-core
+                mkdir -p core
+                git clone --depth 1 --branch huskydg/xhuskydg \
+                  https://github.com/vincentng295/Xray-core.git core/xray-core
+
+                WANT_GO=$(sed -n 's/^go \([0-9.]*\).*/\1/p' core/xray-core/go.mod | head -n 1)
+                if [ -z "$WANT_GO" ]; then WANT_GO="1.24"; fi
+                LOWEST=$(printf '%s\n1.24\n' "$WANT_GO" | sort -V | head -n 1)
+                if [ "$LOWEST" = "$WANT_GO" ] && [ "$WANT_GO" != "1.24" ]; then
+                  WANT_GO="1.24"
+                fi
+                echo "Selected Go version: ${WANT_GO}"
+
+                if ! command -v go >/dev/null 2>&1; then
+                  HOMEBREW_NO_AUTO_UPDATE=1 brew install go
+                fi
+                if ! command -v xcodegen >/dev/null 2>&1; then
+                  HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+                fi
+
+                export GOTOOLCHAIN=auto
+                export PATH="$(go env GOPATH)/bin:$PATH"
+
+                cd go-bridge
+                go mod edit -go="${WANT_GO}"
+                go mod tidy
+                go get golang.org/x/mobile/bind@latest
+                go install golang.org/x/mobile/cmd/gomobile@latest
+                go install golang.org/x/mobile/cmd/gobind@latest
+                gomobile init
+                mkdir -p ../ios/Frameworks
+                gomobile bind -target=ios -iosversion=15.0 -trimpath \
+                  -ldflags="-s -w -buildid= -checklinkname=0" \
+                  -o ../ios/Frameworks/MagicCore.xcframework .
+
+                cd ../ios
+                xcodegen generate
+                xcodebuild \
+                  -project MagicV2Ray.xcodeproj \
+                  -scheme MagicV2Ray \
+                  -configuration Release \
+                  -sdk iphoneos \
+                  -destination 'generic/platform=iOS' \
+                  -derivedDataPath build/DerivedData \
+                  CODE_SIGNING_ALLOWED=NO \
+                  CODE_SIGNING_REQUIRED=NO \
+                  CODE_SIGN_IDENTITY="" \
+                  AD_HOC_CODE_SIGNING_ALLOWED=NO \
+                  build
+
+                mkdir -p build/Payload
+                cp -R build/DerivedData/Build/Products/Release-iphoneos/MagicV2Ray.app build/Payload/
+                cd build
+                zip -qr MagicV2Ray-v8-iOS-Unsigned.ipa Payload
+                ls -lh MagicV2Ray-v8-iOS-Unsigned.ipa
+      - deploy-to-bitrise-io@2:
+          inputs:
+            - deploy_path: $BITRISE_SOURCE_DIR/work/MagicV2Ray-iOS/ios/build/MagicV2Ray-v8-iOS-Unsigned.ipa
