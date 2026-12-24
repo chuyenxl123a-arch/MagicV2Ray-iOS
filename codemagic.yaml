@@ -94,9 +94,8 @@ workflows:
           # 1. Giu nguyen ban va closure WebViewController.swift (tranh loi status 65)
           python3 -c 'import re,sys; p=sys.argv[1]; s=open(p).read(); s=re.sub(r"loadOrCreateVPNManager\s*\{\s*_\s+in\s*\}", "loadOrCreateVPNManager { _, _ in }", s); open(p,"w").write(s)' MagicV2Ray/WebViewController.swift
 
-          # 2. Ghim dung Tun2SocksKit 5.16.0 (tranh loi checksum 74 va API 65)
-          #    va tat embed: true cho MagicCore.xcframework neu co trong project.yml
-          python3 -c 'import re; p="project.yml"; s=open(p).read(); s=re.sub(r"from:\s*[\x27\"]?2\.6\.0[\x27\"]?", "exactVersion: \"5.16.0\"", s); s=s.replace("2.6.0", "5.16.0"); s=re.sub(r"(-[ \t]+framework:[ \t]+Frameworks/MagicCore\.xcframework[ \t]*\n)([ \t]+embed:[ \t]+true[ \t]*\n)", r"\1        embed: false\n", s); open(p, "w").write(s)'
+          # 2. Ghim dung Tun2SocksKit 5.16.0 (tranh loi checksum 74 va API 65) va tat embed static framework
+          python3 -c 'import re; p="project.yml"; s=open(p).read(); s=re.sub(r"from:\s*\S*2\.6\.0\S*", "exactVersion: \"5.16.0\"", s); s=s.replace("2.6.0", "5.16.0"); s=re.sub(r"(-[ \t]+framework:[ \t]+Frameworks/MagicCore\.xcframework[ \t]*\n)([ \t]+embed:[ \t]+true[ \t]*\n)", r"\1        embed: false\n", s); open(p, "w").write(s)'
 
           # 3. Sinh du an Xcode va bien dich Release chuan iphoneos arm64
           rm -rf MagicV2Ray.xcodeproj build/DerivedData/SourcePackages
@@ -121,12 +120,12 @@ workflows:
           APP="build/Payload/MagicV2Ray.app"
           EXT="$APP/PlugIns/PacketTunnel.appex"
 
-          # Xac nhan du thanh phan goc: App chinh, WebUI v8.0 va PacketTunnel VPN
+          # Kiem tra bat buoc du thanh phan goc: App chinh, WebUI v8.0 va PacketTunnel VPN
           test -f "$APP/MagicV2Ray"
           test -d "$APP/webroot"
           test -f "$EXT/PacketTunnel"
 
-          # Go thu vien tinh (ar archive) bi nhung nham vao Frameworks/ (nguyen nhan gay loi khong cai duoc tren iOS)
+          # Go moi ban sao thu vien khong phai dylib (static archive cua gomobile) trong Frameworks/
           for FW_DIR in "$APP/Frameworks" "$EXT/Frameworks"; do
             if [ -d "$FW_DIR" ]; then
               for FW in "$FW_DIR"/*.framework; do
@@ -134,8 +133,8 @@ workflows:
                 FW_NAME=$(basename "$FW" .framework)
                 if [ -f "$FW/$FW_NAME" ]; then
                   FILE_TYPE=$(file -b "$FW/$FW_NAME")
-                  echo "Embedded framework $FW_NAME -> $FILE_TYPE"
-                  if echo "$FILE_TYPE" | grep -qi "ar archive"; then
+                  echo "Checking embedded framework $FW_NAME -> $FILE_TYPE"
+                  if ! echo "$FILE_TYPE" | grep -qi "dynamically linked shared library"; then
                     if ! otool -L "$APP/MagicV2Ray" "$EXT/PacketTunnel" | grep -q "${FW_NAME}.framework"; then
                       echo "Removing static framework copy $FW (already statically linked into executables)"
                       rm -rf "$FW"
@@ -150,7 +149,7 @@ workflows:
           # Don sach chu ky cu va tep rac he thong
           find "$APP" \( -name "_CodeSignature" -o -name "embedded.mobileprovision" -o -name ".DS_Store" \) -prune -exec rm -rf {} +
 
-          # Chuan hoa Info.plist cho ca App chinh va PacketTunnel.appex
+          # Chuan hoa va dong bo Info.plist giua App chinh va PacketTunnel.appex
           PB="/usr/libexec/PlistBuddy"
           APP_PLIST="$APP/Info.plist"
           EXT_PLIST="$EXT/Info.plist"
@@ -162,43 +161,60 @@ workflows:
             "$PB" -c "Set :$2 $3" "$1" 2>/dev/null || "$PB" -c "Add :$2 bool $3" "$1"
           }
 
+          APP_VER=$("$PB" -c "Print :CFBundleShortVersionString" "$APP_PLIST" 2>/dev/null || echo "8.0")
+          APP_BUILD=$("$PB" -c "Print :CFBundleVersion" "$APP_PLIST" 2>/dev/null || echo "8")
+
           ensure_str "$APP_PLIST" "CFBundleIdentifier" "$BUNDLE_ID"
           ensure_str "$APP_PLIST" "CFBundleExecutable" "MagicV2Ray"
           ensure_str "$APP_PLIST" "CFBundlePackageType" "APPL"
+          ensure_str "$APP_PLIST" "CFBundleShortVersionString" "$APP_VER"
+          ensure_str "$APP_PLIST" "CFBundleVersion" "$APP_BUILD"
           ensure_str "$APP_PLIST" "MinimumOSVersion" "15.0"
           ensure_bool "$APP_PLIST" "LSRequiresIPhoneOS" "true"
-          "$PB" -c "Print :CFBundleShortVersionString" "$APP_PLIST" >/dev/null 2>&1 || "$PB" -c "Add :CFBundleShortVersionString string 8.0" "$APP_PLIST"
-          "$PB" -c "Print :CFBundleVersion" "$APP_PLIST" >/dev/null 2>&1 || "$PB" -c "Add :CFBundleVersion string 8" "$APP_PLIST"
           "$PB" -c "Delete :CFBundleSupportedPlatforms" "$APP_PLIST" 2>/dev/null || true
           "$PB" -c "Add :CFBundleSupportedPlatforms array" "$APP_PLIST"
           "$PB" -c "Add :CFBundleSupportedPlatforms:0 string iPhoneOS" "$APP_PLIST"
+          if ! "$PB" -c "Print :UIDeviceFamily" "$APP_PLIST" >/dev/null 2>&1; then
+            "$PB" -c "Add :UIDeviceFamily array" "$APP_PLIST"
+            "$PB" -c "Add :UIDeviceFamily:0 integer 1" "$APP_PLIST"
+            "$PB" -c "Add :UIDeviceFamily:1 integer 2" "$APP_PLIST"
+          fi
           "$PB" -c "Delete :UISupportedDevices" "$APP_PLIST" 2>/dev/null || true
 
           ensure_str "$EXT_PLIST" "CFBundleIdentifier" "${BUNDLE_ID}.tunnel"
           ensure_str "$EXT_PLIST" "CFBundleExecutable" "PacketTunnel"
           ensure_str "$EXT_PLIST" "CFBundlePackageType" "XPC!"
+          ensure_str "$EXT_PLIST" "CFBundleShortVersionString" "$APP_VER"
+          ensure_str "$EXT_PLIST" "CFBundleVersion" "$APP_BUILD"
           ensure_str "$EXT_PLIST" "MinimumOSVersion" "15.0"
-          "$PB" -c "Print :CFBundleShortVersionString" "$EXT_PLIST" >/dev/null 2>&1 || "$PB" -c "Add :CFBundleShortVersionString string 8.0" "$EXT_PLIST"
-          "$PB" -c "Print :CFBundleVersion" "$EXT_PLIST" >/dev/null 2>&1 || "$PB" -c "Add :CFBundleVersion string 8" "$EXT_PLIST"
           "$PB" -c "Delete :CFBundleSupportedPlatforms" "$EXT_PLIST" 2>/dev/null || true
           "$PB" -c "Add :CFBundleSupportedPlatforms array" "$EXT_PLIST"
           "$PB" -c "Add :CFBundleSupportedPlatforms:0 string iPhoneOS" "$EXT_PLIST"
+          if ! "$PB" -c "Print :UIDeviceFamily" "$EXT_PLIST" >/dev/null 2>&1; then
+            "$PB" -c "Add :UIDeviceFamily array" "$EXT_PLIST"
+            "$PB" -c "Add :UIDeviceFamily:0 integer 1" "$EXT_PLIST"
+            "$PB" -c "Add :UIDeviceFamily:1 integer 2" "$EXT_PLIST"
+          fi
           "$PB" -c "Delete :UISupportedDevices" "$EXT_PLIST" 2>/dev/null || true
+
+          # Kiem tra tinh hop le cua Info.plist va NSExtension
+          plutil -lint "$APP_PLIST" "$EXT_PLIST"
+          "$PB" -c "Print :NSExtension:NSExtensionPointIdentifier" "$EXT_PLIST"
 
           chmod +x "$APP/MagicV2Ray" "$EXT/PacketTunnel"
 
           echo "=== Final IPA Integrity Audit ==="
+          ls -lh "$APP/MagicV2Ray" "$EXT/PacketTunnel"
           file "$APP/MagicV2Ray" "$EXT/PacketTunnel"
           otool -L "$APP/MagicV2Ray"
           otool -L "$EXT/PacketTunnel"
-          plutil -p "$APP_PLIST"
-          plutil -p "$EXT_PLIST"
           ls -la "$APP"
           ls -la "$APP/PlugIns"
           if [ -d "$APP/Frameworks" ]; then ls -la "$APP/Frameworks"; else echo "Frameworks dir clean (no static archives)"; fi
 
           cd build
           zip -qry MagicV2Ray-v8-iOS-Unsigned.ipa Payload
+          unzip -tq MagicV2Ray-v8-iOS-Unsigned.ipa
           ls -lh MagicV2Ray-v8-iOS-Unsigned.ipa
     artifacts:
       - work/MagicV2Ray-iOS/ios/build/MagicV2Ray-v8-iOS-Unsigned.ipa
