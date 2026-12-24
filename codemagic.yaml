@@ -1,0 +1,112 @@
+workflows:
+  magicv2ray-ios-ipa:
+    name: Build MagicV2Ray v8.0 iOS IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        BUNDLE_ID: "com.custom.magicv2ray"
+        APP_GROUP_ID: "group.com.custom.magicv2ray"
+    cache:
+      cache_paths:
+        - $HOME/go/pkg/mod
+        - $HOME/go/bin
+        - $HOME/Library/Caches/go-build
+    scripts:
+      - name: Extract MagicV2Ray-iOS-v8.0-GitHub.zip
+        script: |
+          set -euo pipefail
+          rm -rf work
+          unzip -qo MagicV2Ray-iOS-v8.0-GitHub.zip -d work
+          ls -la work/MagicV2Ray-iOS
+      - name: Apply custom Bundle ID and App Group ID
+        script: |
+          set -euo pipefail
+          cd work/MagicV2Ray-iOS
+          echo "Using Bundle ID: $BUNDLE_ID"
+          echo "Using App Group: $APP_GROUP_ID"
+          if [ "$BUNDLE_ID" != "com.custom.magicv2ray" ]; then
+            sed -i '' "s/com\.custom\.magicv2ray/${BUNDLE_ID}/g" \
+              ios/project.yml \
+              ios/MagicV2Ray/WebViewController.swift \
+              ios/PacketTunnel/PacketTunnelProvider.swift
+          fi
+          if [ "$APP_GROUP_ID" != "group.com.custom.magicv2ray" ]; then
+            sed -i '' "s/group\.com\.custom\.magicv2ray/${APP_GROUP_ID}/g" \
+              ios/MagicV2Ray/MagicV2Ray.entitlements \
+              ios/PacketTunnel/PacketTunnel.entitlements \
+              ios/MagicV2Ray/WebViewController.swift \
+              ios/PacketTunnel/PacketTunnelProvider.swift
+          fi
+      - name: Clone custom Xray-core (huskydg/xhuskydg)
+        script: |
+          set -euo pipefail
+          cd work/MagicV2Ray-iOS
+          rm -rf core/xray-core
+          mkdir -p core
+          git clone --depth 1 --branch huskydg/xhuskydg \
+            https://github.com/vincentng295/Xray-core.git core/xray-core
+      - name: Install Go, XcodeGen and build MagicCore.xcframework
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:$PATH"
+          cd work/MagicV2Ray-iOS
+          WANT_GO=$(sed -n 's/^go \([0-9.]*\).*/\1/p' core/xray-core/go.mod | head -n 1)
+          if [ -z "$WANT_GO" ]; then WANT_GO="1.24"; fi
+          LOWEST=$(printf '%s\n1.24\n' "$WANT_GO" | sort -V | head -n 1)
+          if [ "$LOWEST" = "$WANT_GO" ] && [ "$WANT_GO" != "1.24" ]; then
+            WANT_GO="1.24"
+          fi
+          echo "Selected Go version: ${WANT_GO}"
+
+          if ! command -v go >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install go
+          fi
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+
+          export GOTOOLCHAIN=auto
+          export PATH="$(go env GOPATH)/bin:$PATH"
+
+          cd go-bridge
+          go mod edit -go="${WANT_GO}"
+          go mod tidy
+          go get golang.org/x/mobile/bind@latest
+          if ! command -v gomobile >/dev/null 2>&1; then
+            go install golang.org/x/mobile/cmd/gomobile@latest
+          fi
+          if ! command -v gobind >/dev/null 2>&1; then
+            go install golang.org/x/mobile/cmd/gobind@latest
+          fi
+          gomobile init
+          mkdir -p ../ios/Frameworks
+          gomobile bind -target=ios -iosversion=15.0 -trimpath \
+            -ldflags="-s -w -buildid= -checklinkname=0" \
+            -o ../ios/Frameworks/MagicCore.xcframework .
+      - name: Generate Xcode project and build unsigned IPA
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:$PATH"
+          cd work/MagicV2Ray-iOS/ios
+          xcodegen generate
+          xcodebuild \
+            -project MagicV2Ray.xcodeproj \
+            -scheme MagicV2Ray \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+          mkdir -p build/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/MagicV2Ray.app build/Payload/
+          cd build
+          zip -qr MagicV2Ray-v8-iOS-Unsigned.ipa Payload
+          ls -lh MagicV2Ray-v8-iOS-Unsigned.ipa
+    artifacts:
+      - work/MagicV2Ray-iOS/ios/build/MagicV2Ray-v8-iOS-Unsigned.ipa
