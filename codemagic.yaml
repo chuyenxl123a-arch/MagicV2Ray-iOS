@@ -185,7 +185,7 @@ workflows:
           gomobile bind -target=ios -iosversion=15.0 -trimpath \
             -ldflags="-s -w -buildid= -checklinkname=0" \
             -o ../ios/Frameworks/MagicCore.xcframework .
-      - name: Build Release App, Fix Resources Layout, Verify CFBundle & Export IPAs
+      - name: Build Release App, Adopt iOS 27 UIScene, Verify & Export IPAs
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
@@ -196,8 +196,8 @@ workflows:
           export IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "Detected iOS SDK version: ${IOS_SDK_VER}"
 
-          # 1. Va WebViewController.swift, ghim Tun2SocksKit 5.16.0, tat embed static framework
-          #    va doi ten thu muc cam ios/Resources -> ios/AppResources (sua triet de loi CFBundle Code=13 & codesign)
+          # 1. Va WebViewController.swift, ghim Tun2SocksKit 5.16.0, bo sung UIScene lifecycle cho iOS 27,
+          #    tat embed static framework va xu ly thu muc cam ios/Resources
           cat <<'PY' > /tmp/patch_project.py
           import os, re, shutil
 
@@ -205,6 +205,76 @@ workflows:
           wvc = open(wvc_path, "r", encoding="utf-8").read()
           wvc = re.sub(r"loadOrCreateVPNManager\s*\{\s*_\s+in\s*\}", "loadOrCreateVPNManager { _, _ in }", wvc)
           open(wvc_path, "w", encoding="utf-8").write(wvc)
+
+          # Bo sung SceneDelegate.swift de dap ung bat buoc UIScene lifecycle tren iOS 27
+          app_del_path = "MagicV2Ray/AppDelegate.swift"
+          app_del_src = open(app_del_path, "r", encoding="utf-8").read()
+          m_cls = re.search(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^{]*UIApplicationDelegate", app_del_src)
+          app_del_cls = m_cls.group(1) if m_cls else "AppDelegate"
+          has_window_prop = bool(re.search(r"\bvar\s+window\s*:\s*UIWindow\?", app_del_src))
+          has_scene_cfg = "configurationForConnecting" in app_del_src
+
+          app_del_patched = re.sub(
+              r"^([ \t]*)((?:self\.)?window[?!]?\.makeKeyAndVisible\(\))",
+              r"\1// \2 // presented via SceneDelegate for iOS 27 UIScene lifecycle",
+              app_del_src,
+              flags=re.MULTILINE,
+          )
+          open(app_del_path, "w", encoding="utf-8").write(app_del_patched)
+
+          if has_window_prop:
+              reuse_block = (
+                  f"        if let appDelegate = UIApplication.shared.delegate as? {app_del_cls},\n"
+                  "           let oldWindow = appDelegate.window,\n"
+                  "           let existingVC = oldWindow.rootViewController {\n"
+                  "            oldWindow.rootViewController = nil\n"
+                  "            oldWindow.isHidden = true\n"
+                  "            appDelegate.window = nil\n"
+                  "            newWindow.rootViewController = existingVC\n"
+                  "        } else {\n"
+                  "            newWindow.rootViewController = WebViewController()\n"
+                  "        }\n"
+              )
+          else:
+              reuse_block = "        newWindow.rootViewController = WebViewController()\n"
+
+          ext_block = ""
+          if not has_scene_cfg:
+              ext_block = (
+                  f"\nextension {app_del_cls} {{\n"
+                  "    func application(\n"
+                  "        _ application: UIApplication,\n"
+                  "        configurationForConnecting connectingSceneSession: UISceneSession,\n"
+                  "        options: UIScene.ConnectionOptions\n"
+                  "    ) -> UISceneConfiguration {\n"
+                  '        let config = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)\n'
+                  "        config.delegateClass = SceneDelegate.self\n"
+                  "        return config\n"
+                  "    }\n"
+                  "}\n"
+              )
+
+          scene_del_src = (
+              "import UIKit\n\n"
+              "@objc(MagicV2RaySceneDelegate)\n"
+              "class SceneDelegate: UIResponder, UIWindowSceneDelegate {\n"
+              "    var window: UIWindow?\n\n"
+              "    func scene(\n"
+              "        _ scene: UIScene,\n"
+              "        willConnectTo session: UISceneSession,\n"
+              "        options connectionOptions: UIScene.ConnectionOptions\n"
+              "    ) {\n"
+              "        guard let windowScene = scene as? UIWindowScene else { return }\n"
+              "        let newWindow = UIWindow(windowScene: windowScene)\n"
+              + reuse_block
+              + "        self.window = newWindow\n"
+              "        newWindow.makeKeyAndVisible()\n"
+              "    }\n"
+              "}\n"
+              + ext_block
+          )
+          open("MagicV2Ray/SceneDelegate.swift", "w", encoding="utf-8").write(scene_del_src)
+          print(f"Generated MagicV2Ray/SceneDelegate.swift (delegate class: {app_del_cls}, has_window={has_window_prop})")
 
           proj_path = "project.yml"
           proj = open(proj_path, "r", encoding="utf-8").read()
@@ -215,6 +285,13 @@ workflows:
               r"\1        embed: false\n",
               proj,
           )
+          if "AppDelegate.swift" in proj and "SceneDelegate.swift" not in proj:
+              proj = re.sub(
+                  r"^([ \t]*-[ \t]*(?:path:[ \t]*)?[^\n]*?)AppDelegate\.swift([^\n]*)$",
+                  r"\1AppDelegate.swift\2\n\1SceneDelegate.swift\2",
+                  proj,
+                  flags=re.MULTILINE,
+              )
 
           if os.path.isdir("Resources"):
               res_files = []
@@ -259,7 +336,7 @@ workflows:
           PY
           python3 /tmp/patch_project.py
 
-          # 2. Sinh du an Xcode va chuan hoa Info.plist nguon truoc khi bien dich
+          # 2. Sinh du an Xcode va chuan hoa Info.plist nguon (kem UIApplicationSceneManifest) truoc khi bien dich
           rm -rf MagicV2Ray.xcodeproj build/DerivedData/SourcePackages build/Payload build/*.ipa
           xcodegen generate
 
@@ -269,7 +346,7 @@ workflows:
           app_bid = os.environ["EFFECTIVE_BUNDLE_ID"]
           ext_bid = os.environ["EFFECTIVE_EXT_BUNDLE_ID"]
 
-          def ensure_source_plist(path, bid, exe, pkg_type, display_name):
+          def ensure_source_plist(path, bid, exe, pkg_type, display_name, is_app):
               if not os.path.isfile(path):
                   return
               with open(path, "rb") as f:
@@ -283,11 +360,25 @@ workflows:
               data.setdefault("CFBundleDevelopmentRegion", "en")
               data.setdefault("CFBundleShortVersionString", "8.0")
               data.setdefault("CFBundleVersion", "8")
+              if is_app:
+                  data["UIApplicationSceneManifest"] = {
+                      "UIApplicationSupportsMultipleScenes": False,
+                      "UISceneConfigurations": {
+                          "UIWindowSceneSessionRoleApplication": [
+                              {
+                                  "UISceneConfigurationName": "Default Configuration",
+                                  "UISceneDelegateClassName": "MagicV2RaySceneDelegate",
+                              }
+                          ]
+                      },
+                  }
+                  if "UILaunchStoryboardName" not in data and "UILaunchScreen" not in data:
+                      data["UILaunchScreen"] = {}
               with open(path, "wb") as f:
                   plistlib.dump(data, f, fmt=plistlib.FMT_XML)
 
-          ensure_source_plist("MagicV2Ray/Info.plist", app_bid, "MagicV2Ray", "APPL", "Magic V2Ray")
-          ensure_source_plist("PacketTunnel/Info.plist", ext_bid, "PacketTunnel", "XPC!", "PacketTunnel")
+          ensure_source_plist("MagicV2Ray/Info.plist", app_bid, "MagicV2Ray", "APPL", "Magic V2Ray", True)
+          ensure_source_plist("PacketTunnel/Info.plist", ext_bid, "PacketTunnel", "XPC!", "PacketTunnel", False)
           PY
           python3 /tmp/prep_source_plists.py
 
@@ -319,7 +410,10 @@ workflows:
           test -d "$APP/webroot"
           test -f "$EXT/PacketTunnel"
 
-          # Chuyen tep tai nguyen ra goc goi (neu khong dung subfolder) va dam bao khong bao gio con thu muc cam Resources/
+          # Xac nhan lop MagicV2RaySceneDelegate da duoc bien dich va gan vao tep chay MagicV2Ray
+          strings "$APP/MagicV2Ray" | grep -q "MagicV2RaySceneDelegate"
+          echo "BINARY SYMBOL CHECK PASS: MagicV2RaySceneDelegate found in MagicV2Ray executable"
+
           cat <<'PY' > /tmp/fix_bundle_layout.py
           import os, shutil
 
@@ -372,7 +466,7 @@ workflows:
           find "$APP" \( -name "_CodeSignature" -o -name "embedded.mobileprovision" -o -name ".DS_Store" \) -prune -exec rm -rf {} +
           printf 'APPL????' > "$APP/PkgInfo"
 
-          # 5. Ghi Info.plist chuan khong con bien $(...)
+          # 5. Ghi Info.plist chuan (khong con bien $(...), du UIApplicationSceneManifest cho iOS 27)
           cat <<'PY' > /tmp/rewrite_plists.py
           import os, plistlib
 
@@ -427,6 +521,19 @@ workflows:
               data["DTSDKName"] = f"iphoneos{sdk_ver}"
               if is_app:
                   data["LSRequiresIPhoneOS"] = True
+                  data["UIApplicationSceneManifest"] = {
+                      "UIApplicationSupportsMultipleScenes": False,
+                      "UISceneConfigurations": {
+                          "UIWindowSceneSessionRoleApplication": [
+                              {
+                                  "UISceneConfigurationName": "Default Configuration",
+                                  "UISceneDelegateClassName": "MagicV2RaySceneDelegate",
+                              }
+                          ]
+                      },
+                  }
+                  if "UILaunchStoryboardName" not in data and "UILaunchScreen" not in data:
+                      data["UILaunchScreen"] = {}
               data.pop("UISupportedDevices", None)
               out_path = os.path.join(bundle_dir, "Info.plist")
               with open(out_path, "wb") as f:
@@ -566,7 +673,7 @@ workflows:
             (cd build && ditto -c -k --norsrc --keepParent Payload MagicV2Ray-v8-iOS-UDID-Signed.ipa)
           fi
 
-          # 9. MO PHONG KIEM DINH CFBUNDLE + ZIP + CODESIGN TREN TAT CA TEP IPA THANH PHAM
+          # 9. MO PHONG KIEM DINH CFBUNDLE + UISCENE + ZIP + CODESIGN TREN TAT CA TEP IPA THANH PHAM
           cat <<'PY' > /tmp/audit_zip.py
           import sys, zipfile
 
@@ -596,7 +703,7 @@ workflows:
           let expectedExtID = ProcessInfo.processInfo.environment["EFFECTIVE_EXT_BUNDLE_ID"]!
           let rootDir = CommandLine.arguments[1]
 
-          func verifyBundle(at path: String, expectedID: String, expectedExe: String) {
+          func verifyBundle(at path: String, expectedID: String, expectedExe: String, requireSceneManifest: Bool) {
               let url = URL(fileURLWithPath: path)
               let plistURL = url.appendingPathComponent("Info.plist")
               guard let data = try? Data(contentsOf: plistURL),
@@ -605,6 +712,17 @@ workflows:
                     plistID == expectedID else {
                   fputs("SIM FAIL: Info.plist CFBundleIdentifier mismatch at \(plistURL.path)\n", stderr)
                   exit(1)
+              }
+              if requireSceneManifest {
+                  guard let manifest = dict["UIApplicationSceneManifest"] as? [String: Any],
+                        let configs = manifest["UISceneConfigurations"] as? [String: Any],
+                        let roles = configs["UIWindowSceneSessionRoleApplication"] as? [[String: Any]],
+                        let first = roles.first,
+                        (first["UISceneDelegateClassName"] as? String) == "MagicV2RaySceneDelegate" else {
+                      fputs("SIM FAIL: Missing UIApplicationSceneManifest -> MagicV2RaySceneDelegate in \(plistURL.path)\n", stderr)
+                      exit(1)
+                  }
+                  print("UISCENE MANIFEST PASS: \(plistURL.path) -> MagicV2RaySceneDelegate")
               }
               guard let bundle = Bundle(url: url), let bid = bundle.bundleIdentifier, bid == expectedID else {
                   fputs("SIM FAIL: Foundation.Bundle returned \(String(describing: Bundle(url: url)?.bundleIdentifier)) != \(expectedID)\n", stderr)
@@ -620,8 +738,8 @@ workflows:
           }
 
           let appPath = rootDir + "/Payload/MagicV2Ray.app"
-          verifyBundle(at: appPath, expectedID: expectedAppID, expectedExe: "MagicV2Ray")
-          verifyBundle(at: appPath + "/PlugIns/PacketTunnel.appex", expectedID: expectedExtID, expectedExe: "PacketTunnel")
+          verifyBundle(at: appPath, expectedID: expectedAppID, expectedExe: "MagicV2Ray", requireSceneManifest: true)
+          verifyBundle(at: appPath + "/PlugIns/PacketTunnel.appex", expectedID: expectedExtID, expectedExe: "PacketTunnel", requireSceneManifest: false)
           let webItems = (try? FileManager.default.contentsOfDirectory(atPath: appPath + "/webroot")) ?? []
           guard !webItems.isEmpty else {
               fputs("SIM FAIL: Missing webroot\n", stderr)
