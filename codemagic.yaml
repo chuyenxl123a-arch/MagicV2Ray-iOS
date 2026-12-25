@@ -1,6 +1,6 @@
 workflows:
-  magicv2ray-ios-ipa:
-    name: Build MagicV2Ray v8.0 iOS IPA (Native Auto-Spoof SNI + DNS Fix)
+  vt0n-shield-ios-ipa:
+    name: Build VT0N Shield v1.0 iOS IPA (Dedicated Viettel 0N App)
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
@@ -8,27 +8,25 @@ workflows:
       groups:
         - udid_cert
       vars:
-        BUNDLE_ID: "com.custom.magicv2ray"
-        APP_GROUP_ID: "group.3aa1c7a12c20bcf7.5"
+        BUNDLE_ID: "com.custom.vt0nshield"
+        APP_GROUP_ID: "group.3aa1c7a12c20bcf7.4"
     cache:
       cache_paths:
         - $HOME/go/pkg/mod
         - $HOME/go/bin
         - $HOME/Library/Caches/go-build
     scripts:
-      - name: Extract zip and detect signing mode
+      - name: Detect signing mode and prepare VT0N Shield workspace
         script: |
           set -euo pipefail
-          rm -rf work /tmp/udid.p12 /tmp/main.mobileprovision /tmp/ext.mobileprovision \
+          rm -rf vt0n_build /tmp/udid.p12 /tmp/main.mobileprovision /tmp/ext.mobileprovision \
             /tmp/main_prov.plist /tmp/ext_prov.plist /tmp/effective_ids.env /tmp/inspect_profile.py
-          unzip -qo MagicV2Ray-iOS-v8.0-GitHub.zip -d work
-          ls -la work/MagicV2Ray-iOS
 
           cat <<'PY' > /tmp/inspect_profile.py
           import os, plistlib, sys
 
-          default_bid = os.environ.get("BUNDLE_ID", "com.custom.magicv2ray").strip()
-          default_grp = os.environ.get("APP_GROUP_ID", "group.3aa1c7a12c20bcf7.5").strip()
+          default_bid = os.environ.get("BUNDLE_ID", "com.custom.vt0nshield").strip()
+          default_grp = os.environ.get("APP_GROUP_ID", "group.3aa1c7a12c20bcf7.4").strip()
 
           with open("/tmp/main_prov.plist", "rb") as f:
               main_prov = plistlib.load(f)
@@ -51,7 +49,7 @@ workflows:
               eff_bid = default_bid
           elif main_pat.endswith(".*"):
               base = main_pat[:-1]
-              eff_bid = default_bid if default_bid.startswith(base) else f"{base}magicv2ray"
+              eff_bid = default_bid if default_bid.startswith(base) else f"{base}vt0nshield"
           else:
               eff_bid = main_pat
 
@@ -63,14 +61,13 @@ workflows:
               if candidate.startswith(base):
                   eff_ext_bid = candidate
               else:
-                  print(f"ERROR: Ho so ext ({ext_pat}) khong khop tien to voi App chinh ({eff_bid}).", file=sys.stderr)
+                  print(f"ERROR: Ext profile ({ext_pat}) does not match main app ({eff_bid}).", file=sys.stderr)
                   sys.exit(1)
           else:
               eff_ext_bid = ext_pat
               if not eff_ext_bid.startswith(f"{eff_bid}."):
                   print(
-                      f"ERROR: Ho so .mobileprovision la App ID co dinh ({main_pat}), khong phai Wildcard (*). "
-                      "De ky ESign hay de trong UDID_P12_BASE64 de xuat ban Ready-AdHoc.ipa da khop App Group.",
+                      f"ERROR: Fixed App ID profile ({main_pat}). Leave UDID_P12_BASE64 empty for ESign dual IPA mode.",
                       file=sys.stderr,
                   )
                   sys.exit(1)
@@ -82,12 +79,7 @@ workflows:
                   matched = any(g.endswith(".*") and default_grp.startswith(g[:-1]) for g in allowed_groups)
                   if not matched:
                       first = allowed_groups[0]
-                      eff_grp = f"{first[:-1]}magicv2ray" if first.endswith(".*") else first
-
-          print(f"Profile Team ID     : {main_team}")
-          print(f"Effective Bundle ID : {eff_bid}")
-          print(f"Effective Ext ID    : {eff_ext_bid}")
-          print(f"Effective App Group : {eff_grp}")
+                      eff_grp = f"{first[:-1]}vt0nshield" if first.endswith(".*") else first
 
           with open("/tmp/effective_ids.env", "w", encoding="utf-8") as out:
               out.write('export SIGN_MODE="udid"\n')
@@ -97,7 +89,7 @@ workflows:
           PY
 
           if [ -n "${UDID_P12_BASE64:-}" ] && [ -n "${UDID_PROVISION_BASE64:-}" ]; then
-            echo "=== MODE: NATIVE APPLE MAC UDID SIGNING (udid_cert detected) ==="
+            echo "=== MODE: NATIVE APPLE MAC UDID SIGNING ==="
             printf '%s' "$UDID_P12_BASE64" | tr -d '\r\n ' | base64 --decode > /tmp/udid.p12
             printf '%s' "$UDID_PROVISION_BASE64" | tr -d '\r\n ' | base64 --decode > /tmp/main.mobileprovision
             if [ -n "${UDID_EXT_PROVISION_BASE64:-}" ]; then
@@ -116,305 +108,11 @@ workflows:
             printf 'export EFFECTIVE_APP_GROUP="%s"\n' "${APP_GROUP_ID}" >> /tmp/effective_ids.env
           fi
           cat /tmp/effective_ids.env
-      - name: Apply Bundle ID, App Group ID & Secure VT 0N Integration
-        script: |
-          set -euo pipefail
-          source /tmp/effective_ids.env
-          cd work/MagicV2Ray-iOS
-
-          cat <<'PY' > /tmp/apply_ids_and_vt0n.py
-          import base64, json, os, re, urllib.parse
-
-          eff_bid = os.environ["EFFECTIVE_BUNDLE_ID"]
-          eff_ext = os.environ["EFFECTIVE_EXT_BUNDLE_ID"]
-          eff_grp = os.environ["EFFECTIVE_APP_GROUP"]
-
-          exts = (".swift", ".entitlements", ".yml", ".yaml", ".plist", ".go", ".js", ".m", ".h", ".json")
-          changed = []
-
-          for root, dirs, files in os.walk("."):
-              dirs[:] = [d for d in dirs if d not in (".git", "build", "core", "Frameworks", "MagicV2Ray.xcodeproj")]
-              for fn in files:
-                  if not fn.endswith(exts):
-                      continue
-                  fp = os.path.join(root, fn)
-                  try:
-                      raw = open(fp, "r", encoding="utf-8").read()
-                  except Exception:
-                      continue
-                  new = raw
-                  if eff_grp != "group.com.custom.magicv2ray":
-                      new = new.replace("group.com.custom.magicv2ray", eff_grp)
-                  if eff_ext != "com.custom.magicv2ray.tunnel":
-                      new = new.replace("com.custom.magicv2ray.tunnel", eff_ext)
-                  if eff_bid != "com.custom.magicv2ray":
-                      new = new.replace("com.custom.magicv2ray", eff_bid)
-                  if new != raw:
-                      open(fp, "w", encoding="utf-8").write(new)
-                      changed.append(fp)
-
-          print(f"Applied EFFECTIVE_BUNDLE_ID={eff_bid}")
-          print(f"Applied EFFECTIVE_EXT_BUNDLE_ID={eff_ext}")
-          print(f"Applied EFFECTIVE_APP_GROUP={eff_grp}")
-          print("Patched files:", changed)
-
-          if eff_grp != "group.com.custom.magicv2ray":
-              for check_fp in (
-                  "ios/MagicV2Ray/MagicV2Ray.entitlements",
-                  "ios/PacketTunnel/PacketTunnel.entitlements",
-                  "ios/MagicV2Ray/WebViewController.swift",
-                  "ios/PacketTunnel/PacketTunnelProvider.swift",
-              ):
-                  if os.path.isfile(check_fp):
-                      txt = open(check_fp, "r", encoding="utf-8").read()
-                      assert "group.com.custom.magicv2ray" not in txt, f"Leftover old App Group in {check_fp}"
-                      assert eff_grp in txt, f"New App Group {eff_grp} missing in {check_fp}"
-              print("APP GROUP SYNC CHECK PASS 100%!")
-
-          discovered_apis = set()
-          for r, _, files in os.walk("webroot"):
-              for fn in files:
-                  if fn.endswith((".js", ".html")):
-                      txt = open(os.path.join(r, fn), "r", encoding="utf-8", errors="ignore").read()
-                      for m in re.findall(r"""['"](/api/[A-Za-z0-9_/-]+)['"]""", txt):
-                          discovered_apis.add(m)
-          print("Discovered WebUI APIs:", sorted(discovered_apis))
-
-          secret_raw = (os.environ.get("PRIVATE_VT0N_LINK") or os.environ.get("PRIVATE_VT0N_UUID") or "").strip()
-          if secret_raw:
-              uuid_val = ""
-              addr = "www.speedtest.net"
-              port = "443"
-              ws_host = "vt.cloudvdt.site"
-              sni = "vt.cloudvdt.site"
-              path = "/"
-              fp = "chrome"
-              remark = "VT 0N-iOS"
-
-              if secret_raw.lower().startswith("vless://"):
-                  body = secret_raw[8:]
-                  if "#" in body:
-                      body, frag = body.split("#", 1)
-                      if frag:
-                          remark = urllib.parse.unquote(frag)
-                  if "?" in body:
-                      auth_part, qs_part = body.split("?", 1)
-                  else:
-                      auth_part, qs_part = body, ""
-                  qs = urllib.parse.parse_qs(qs_part)
-                  if "remarks" in qs and qs["remarks"][0]:
-                      remark = qs["remarks"][0]
-                  if "obfsParam" in qs and qs["obfsParam"][0]:
-                      ws_host = qs["obfsParam"][0]
-                  if "host" in qs and qs["host"][0]:
-                      ws_host = qs["host"][0]
-                  if "peer" in qs and qs["peer"][0]:
-                      sni = qs["peer"][0]
-                  if "sni" in qs and qs["sni"][0]:
-                      sni = qs["sni"][0]
-                  if "path" in qs and qs["path"][0]:
-                      path = qs["path"][0]
-                  if "fingerprint" in qs and qs["fingerprint"][0]:
-                      fp = qs["fingerprint"][0]
-                  if "fp" in qs and qs["fp"][0]:
-                      fp = qs["fp"][0]
-
-                  if "@" in auth_part:
-                      uuid_val, hp = auth_part.split("@", 1)
-                      if ":" in hp:
-                          addr, port = hp.rsplit(":", 1)
-                  else:
-                      pad = auth_part + "=" * ((4 - len(auth_part) % 4) % 4)
-                      dec = base64.b64decode(pad).decode("utf-8")
-                      if "@" in dec:
-                          uinfo, hp = dec.split("@", 1)
-                          uuid_val = uinfo.split(":", 1)[1] if ":" in uinfo else uinfo
-                          if ":" in hp:
-                              addr, port = hp.rsplit(":", 1)
-              else:
-                  uuid_val = secret_raw
-
-              if uuid_val:
-                  q = urllib.parse.urlencode(
-                      {
-                          "encryption": "none",
-                          "security": "tls",
-                          "sni": sni,
-                          "fp": fp,
-                          "alpn": "http/1.1",
-                          "type": "ws",
-                          "host": ws_host,
-                          "path": path,
-                      },
-                      quote_via=urllib.parse.quote,
-                  )
-                  std_vless = f"vless://{uuid_val}@{addr}:{port}?{q}#{urllib.parse.quote(remark)}"
-                  seed_path = os.path.join("webroot", "vt0n_seed.b64")
-                  open(seed_path, "w", encoding="utf-8").write(base64.b64encode(std_vless.encode("utf-8")).decode("ascii"))
-                  print(f"VT 0N private config packaged securely (host={addr}:{port}, sni={sni}, ws_host={ws_host}, alpn=http/1.1, UUID MASKED).")
-
-          import_candidates = [p for p in sorted(discovered_apis) if any(k in p.lower() for k in ("import", "profile", "node", "config", "add"))]
-          for fallback in ("/api/import", "/api/profiles/import", "/api/nodes/import", "/api/node/import", "/api/nodes", "/api/profiles"):
-              if fallback not in import_candidates:
-                  import_candidates.append(fallback)
-
-          helper_js = r"""(function(){
-            var IMPORT_ENDPOINTS = __IMPORT_ENDPOINTS__;
-
-            function convertShadowrocketVless(uri) {
-              try {
-                if (typeof uri !== 'string' || !/^vless:\/\//i.test(uri)) return uri;
-                var rest = uri.slice(8);
-                var frag = '';
-                var hashIdx = rest.indexOf('#');
-                if (hashIdx >= 0) { frag = rest.slice(hashIdx + 1); rest = rest.slice(0, hashIdx); }
-                var qIdx = rest.indexOf('?');
-                var auth = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
-                var qs = qIdx >= 0 ? rest.slice(qIdx + 1) : '';
-                if (auth.indexOf('@') !== -1) {
-                  if (qs.indexOf('type=ws') !== -1 && qs.indexOf('security=tls') !== -1 && qs.indexOf('alpn=') === -1) {
-                    return 'vless://' + auth + '?' + qs + '&alpn=http%2F1.1' + (frag ? '#' + frag : '');
-                  }
-                  return uri;
-                }
-                var b64 = auth.replace(/-/g, '+').replace(/_/g, '/');
-                while (b64.length % 4) b64 += '=';
-                var decoded = atob(b64);
-                var atIdx = decoded.indexOf('@');
-                if (atIdx < 0) return uri;
-                var userInfo = decoded.slice(0, atIdx);
-                var hostPort = decoded.slice(atIdx + 1);
-                var colonIdx = userInfo.indexOf(':');
-                var enc = colonIdx >= 0 ? userInfo.slice(0, colonIdx) : 'none';
-                var uuid = colonIdx >= 0 ? userInfo.slice(colonIdx + 1) : userInfo;
-                var params = new URLSearchParams(qs);
-                var out = new URLSearchParams();
-                out.set('encryption', enc || 'none');
-                var obfs = (params.get('obfs') || '').toLowerCase();
-                var netType = obfs === 'websocket' ? 'ws' : (params.get('type') || (obfs || 'tcp'));
-                out.set('type', netType);
-                var tls = params.get('tls');
-                var sec = params.get('security') || ((tls === '1' || tls === 'true') ? 'tls' : 'none');
-                out.set('security', sec);
-                var host = params.get('obfsParam') || params.get('host') || '';
-                var sni = params.get('peer') || params.get('sni') || host;
-                if (sni) out.set('sni', sni);
-                if (host) out.set('host', host);
-                out.set('path', params.get('path') || '/');
-                var fp = params.get('fingerprint') || params.get('fp') || 'chrome';
-                if (fp) out.set('fp', fp);
-                if (netType === 'ws' && sec === 'tls') out.set('alpn', 'http/1.1');
-                var remark = params.get('remarks') || (frag ? decodeURIComponent(frag) : 'VT 0N');
-                return 'vless://' + uuid + '@' + hostPort + '?' + out.toString() + '#' + encodeURIComponent(remark);
-              } catch (e) {
-                return uri;
-              }
-            }
-
-            function normalizeText(str) {
-              if (typeof str !== 'string' || str.indexOf('vless://') === -1) return str;
-              return str.replace(/vless:\/\/[^\s"'<>\\]+/gi, function(m){ return convertShadowrocketVless(m); });
-            }
-
-            window.__convertShadowrocketVless = convertShadowrocketVless;
-
-            if (typeof window.fetch === 'function') {
-              var origFetch = window.fetch.bind(window);
-              window.fetch = function(input, init) {
-                try {
-                  if (init && typeof init.body === 'string' && init.body.indexOf('vless://') !== -1) {
-                    var copy = Object.assign({}, init, { body: normalizeText(init.body) });
-                    return origFetch(input, copy);
-                  }
-                } catch (e) {}
-                return origFetch(input, init);
-              };
-            }
-
-            document.addEventListener('paste', function(ev) {
-              try {
-                var t = ev.target;
-                if (!t || (t.tagName !== 'TEXTAREA' && t.tagName !== 'INPUT')) return;
-                setTimeout(function() {
-                  if (typeof t.value === 'string' && t.value.indexOf('vless://') !== -1) {
-                    var fixed = normalizeText(t.value);
-                    if (fixed !== t.value) {
-                      t.value = fixed;
-                      t.dispatchEvent(new Event('input', { bubbles: true }));
-                      t.dispatchEvent(new Event('change', { bubbles: true }));
-                    }
-                  }
-                }, 30);
-              } catch (e) {}
-            }, true);
-
-            window.addEventListener('load', function() {
-              try {
-                if (localStorage.getItem('vt0n_seeded_v8_3') === '1') return;
-                fetch('./vt0n_seed.b64').then(function(r) {
-                  if (!r.ok) return null;
-                  return r.text();
-                }).then(function(b64) {
-                  if (!b64 || !b64.trim()) return;
-                  var uri = atob(b64.trim());
-                  var body = JSON.stringify({ uri: uri, link: uri, url: uri, content: uri, data: uri, text: uri, raw: uri });
-                  var tryNext = function(i) {
-                    if (i >= IMPORT_ENDPOINTS.length) return;
-                    fetch(IMPORT_ENDPOINTS[i], {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: body
-                    }).then(function(res) {
-                      if (res && res.ok) {
-                        localStorage.setItem('vt0n_seeded_v8_3', '1');
-                        setTimeout(function(){ location.reload(); }, 450);
-                      } else {
-                        tryNext(i + 1);
-                      }
-                    }).catch(function(){ tryNext(i + 1); });
-                  };
-                  setTimeout(function(){ tryNext(0); }, 800);
-                }).catch(function(){});
-              } catch (e) {}
-            });
-          })();
-          """.replace("__IMPORT_ENDPOINTS__", json.dumps(import_candidates))
-
-          open(os.path.join("webroot", "vt0n-helper.js"), "w", encoding="utf-8").write(helper_js)
-          idx_path = os.path.join("webroot", "index.html")
-          if os.path.isfile(idx_path):
-              html = open(idx_path, "r", encoding="utf-8").read()
-              if "vt0n-helper.js" not in html:
-                  if "</body>" in html:
-                      html = html.replace("</body>", '<script src="vt0n-helper.js"></script>\n</body>', 1)
-                  else:
-                      html += '\n<script src="vt0n-helper.js"></script>\n'
-                  open(idx_path, "w", encoding="utf-8").write(html)
-                  print("Injected vt0n-helper.js into webroot/index.html")
-          PY
-          python3 /tmp/apply_ids_and_vt0n.py
-          rm -f /tmp/apply_ids_and_vt0n.py
-      - name: Clone custom Xray-core (huskydg/xhuskydg)
-        script: |
-          set -euo pipefail
-          cd work/MagicV2Ray-iOS
-          rm -rf core/xray-core
-          mkdir -p core
-          git clone --depth 1 --branch huskydg/xhuskydg \
-            https://github.com/vincentng295/Xray-core.git core/xray-core
-      - name: Audit Auto-Spoof SNI, Patch Go DNS (Preserve Native Spoof/Fragment) & Build MagicCore
+          mkdir -p vt0n_build/go-core vt0n_build/ios/VT0NShield/Assets.xcassets/AppIcon.appiconset vt0n_build/ios/PacketTunnel vt0n_build/ios/Frameworks
+      - name: Generate VT0NCore Go Engine (VLESS + WS + TLS + 7-Mode Darwin Anti-DPI), Test & Build XCFramework
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
-          cd work/MagicV2Ray-iOS
-          WANT_GO=$(awk '/^go [0-9.]+/ {print $2; exit}' core/xray-core/go.mod)
-          if [ -z "$WANT_GO" ]; then WANT_GO="1.24"; fi
-          LOWEST=$(printf '%s\n1.24\n' "$WANT_GO" | sort -V | awk 'NR==1 {print}')
-          if [ "$LOWEST" = "$WANT_GO" ] && [ "$WANT_GO" != "1.24" ]; then
-            WANT_GO="1.24"
-          fi
-          echo "Selected Go version: ${WANT_GO}"
-
           if ! command -v go >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install go
           fi
@@ -425,93 +123,308 @@ workflows:
           export GOTOOLCHAIN=auto
           export PATH="$(go env GOPATH)/bin:$PATH"
 
-          cat <<'PY' > /tmp/audit_and_patch_go.py
-          import os, re, textwrap
+          cat <<'PY' > /tmp/gen_go_core.py
+          import os, textwrap
 
-          bridge_dir = "go-bridge"
-          go_files = sorted(f for f in os.listdir(bridge_dir) if f.endswith(".go") and not f.endswith("_test.go"))
-          pkg_name = "magiccore"
-          for fn in go_files:
-              txt = open(os.path.join(bridge_dir, fn), "r", encoding="utf-8").read()
-              m = re.search(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)", txt, re.M)
-              if m:
-                  pkg_name = m.group(1)
-                  break
-          print(f"Detected go-bridge package: {pkg_name}, files: {go_files}")
+          go_dir = "vt0n_build/go-core"
 
-          # 1. Audit chi tiet cach go-bridge va core/xray-core (huskydg/xhuskydg) xu ly auto_spoof_sni & fragment
-          print("=== AUDIT: go-bridge spoof / fragment / dialerProxy / finalmask ===")
-          shown = 0
-          for fn in go_files:
-              fp = os.path.join(bridge_dir, fn)
-              for idx, ln in enumerate(open(fp, "r", encoding="utf-8").read().splitlines(), 1):
-                  low = ln.lower()
-                  if any(k in low for k in ("spoof", "fragment", "dialerproxy", "finalmask", "allowinsecure", "goos")):
-                      print(f"  {fn}:{idx}: {ln.strip()[:140]}")
-                      shown += 1
-                      if shown >= 80:
-                          break
-              if shown >= 80:
-                  break
+          go_mod = textwrap.dedent("""
+            module vt0ncore
 
-          print("=== AUDIT: core/xray-core spoof files & build tags ===")
-          spoof_files = []
-          for root, dirs, files in os.walk("core/xray-core"):
-              dirs[:] = [d for d in dirs if d != ".git"]
-              for fn in files:
-                  if not fn.endswith(".go") or fn.endswith("_test.go"):
-                      continue
-                  fp = os.path.join(root, fn)
-                  txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
-                  if "spoof" in txt.lower() or "fakesni" in txt.lower():
-                      first_lines = [l.strip() for l in txt.splitlines()[:5] if l.strip().startswith("//")]
-                      spoof_files.append((fp, first_lines))
-          for fp, tags in spoof_files[:40]:
-              print(f"  {fp}  tags={tags}")
-          print(f"Total xray-core files mentioning spoof/fakesni: {len(spoof_files)}")
+            go 1.24
+          """).lstrip()
+          open(os.path.join(go_dir, "go.mod"), "w", encoding="utf-8").write(go_mod)
 
-          xray_mod = "github.com/xtls/xray-core"
-          if os.path.isfile("core/xray-core/go.mod"):
-              gm = open("core/xray-core/go.mod", "r", encoding="utf-8").read()
-              mm = re.search(r"^\s*module\s+(\S+)", gm, re.M)
-              if mm:
-                  xray_mod = mm.group(1).strip()
-          print(f"Detected Xray-core Go module: {xray_mod}")
-
-          # 2. Tao ios_netfix.go: CHI sua DNS localdns + xoa allowInsecure + chuan hoa ALPN/wsHost,
-          #    GIU NGUYEN 100% Auto Spoof SNI, Fragment (50-100 / 10-20), dialerProxy, finalmask & fingerprint goc!
-          #    Dong thoi ghi tom tat cau hinh (da an UUID) vao dung file xray.log de kiem chung tren iPhone.
-          ios_netfix_template = textwrap.dedent(r"""
-            package __PKG_NAME__
+          engine_go = textwrap.dedent(r"""
+            package vt0ncore
 
             import (
+              "bufio"
               "bytes"
               "context"
+              "crypto/rand"
+              "crypto/tls"
+              "encoding/base64"
               "encoding/binary"
+              "encoding/hex"
               "encoding/json"
+              "errors"
               "fmt"
               "io"
               "net"
+              "net/url"
               "os"
+              "path/filepath"
+              "strconv"
               "strings"
               "sync"
+              "sync/atomic"
+              "syscall"
               "time"
+              "unsafe"
             )
 
-            type iosDNSCacheEntry struct {
-              bestDNS string
-              ips     []string
-              expires time.Time
+            type VT0NConfig struct {
+              UUID           string `json:"uuid"`
+              Address        string `json:"address"`
+              Port           int    `json:"port"`
+              TLS            bool   `json:"tls"`
+              SNI            string `json:"sni"`
+              WSHost         string `json:"wsHost"`
+              WSPath         string `json:"wsPath"`
+              DecoySNI       string `json:"decoySNI"`
+              AntiDPIMode    string `json:"antiDPIMode"`
+              LowTTL         int    `json:"lowTTL"`
+              MTU            int    `json:"mtu"`
+              DirectDNS      string `json:"directDNS"`
+              EdgeIPOverride string `json:"edgeIPOverride"`
+              Remark         string `json:"remark"`
+              SocksAddr      string `json:"socksAddr"`
+              InsecureSkip   bool   `json:"insecureSkip"`
             }
 
-            var (
-              iosDNSCacheMu sync.Mutex
-              iosDNSCache   = map[string]iosDNSCacheEntry{}
-            )
+            type ProbeItem struct {
+              Mode   string `json:"mode"`
+              OK     bool   `json:"ok"`
+              MS     int64  `json:"ms"`
+              Detail string `json:"detail"`
+            }
 
-            func iosBuildDNSQueryA(domain string) []byte {
+            type ProbeReport struct {
+              DNS     string      `json:"dns"`
+              EdgeIP  string      `json:"edgeIP"`
+              Winner  string      `json:"winner"`
+              Results []ProbeItem `json:"results"`
+              Error   string      `json:"error,omitempty"`
+            }
+
+            type EngineStats struct {
+              Running    bool   `json:"running"`
+              UpBytes    int64  `json:"upBytes"`
+              DownBytes  int64  `json:"downBytes"`
+              ActiveMode string `json:"activeMode"`
+              DirectDNS  string `json:"directDNS"`
+              EdgeIP     string `json:"edgeIP"`
+              Conns      int64  `json:"conns"`
+            }
+
+            type coreState struct {
+              mu         sync.Mutex
+              running    bool
+              cfg        VT0NConfig
+              uuidBytes  [16]byte
+              activeMode string
+              directDNS  string
+              edgeIP     string
+              tcpLn      net.Listener
+              udpConn    *net.UDPConn
+              ctx        context.Context
+              cancel     context.CancelFunc
+              logFile    *os.File
+              logMu      sync.Mutex
+              upBytes    int64
+              downBytes  int64
+              connCount  int64
+            }
+
+            var globalState = &coreState{}
+
+            func (s *coreState) logf(format string, args ...interface{}) {
+              msg := fmt.Sprintf(format, args...)
+              line := time.Now().Format("15:04:05.000") + " " + msg + "\n"
+              fmt.Print(line)
+              s.logMu.Lock()
+              if s.logFile != nil {
+                _, _ = s.logFile.WriteString(line)
+              }
+              s.logMu.Unlock()
+            }
+
+            func parseUUIDBytes(u string) ([16]byte, error) {
+              var out [16]byte
+              clean := strings.ReplaceAll(strings.TrimSpace(u), "-", "")
+              if len(clean) != 32 {
+                return out, fmt.Errorf("invalid UUID length: %d", len(clean))
+              }
+              b, err := hex.DecodeString(clean)
+              if err != nil || len(b) != 16 {
+                return out, errors.New("invalid UUID hex")
+              }
+              copy(out[:], b)
+              return out, nil
+            }
+
+            func defaultConfig() VT0NConfig {
+              return VT0NConfig{
+                Address:     "www.speedtest.net",
+                Port:        443,
+                TLS:         true,
+                SNI:         "vt.cloudvdt.site",
+                WSHost:      "vt.cloudvdt.site",
+                WSPath:      "/",
+                DecoySNI:    "www.speedtest.net",
+                AntiDPIMode: "auto",
+                LowTTL:      3,
+                MTU:         1280,
+                DirectDNS:   "auto",
+                Remark:      "VT 0N-iOS",
+                SocksAddr:   "127.0.0.1:10808",
+              }
+            }
+
+            func normalizeConfig(cfg VT0NConfig) VT0NConfig {
+              def := defaultConfig()
+              if cfg.Address == "" {
+                cfg.Address = def.Address
+              }
+              if cfg.Port <= 0 {
+                if cfg.TLS {
+                  cfg.Port = 443
+                } else {
+                  cfg.Port = 80
+                }
+              }
+              if cfg.WSHost == "" {
+                if cfg.SNI != "" {
+                  cfg.WSHost = cfg.SNI
+                } else {
+                  cfg.WSHost = cfg.Address
+                }
+              }
+              if cfg.SNI == "" {
+                cfg.SNI = cfg.WSHost
+              }
+              if cfg.WSPath == "" {
+                cfg.WSPath = "/"
+              }
+              if cfg.DecoySNI == "" {
+                if net.ParseIP(cfg.Address) == nil {
+                  cfg.DecoySNI = cfg.Address
+                } else {
+                  cfg.DecoySNI = "www.speedtest.net"
+                }
+              }
+              if cfg.AntiDPIMode == "" {
+                cfg.AntiDPIMode = "auto"
+              }
+              if cfg.LowTTL <= 0 || cfg.LowTTL > 32 {
+                cfg.LowTTL = 3
+              }
+              if cfg.MTU < 576 || cfg.MTU > 9000 {
+                cfg.MTU = 1280
+              }
+              if cfg.SocksAddr == "" {
+                cfg.SocksAddr = "127.0.0.1:10808"
+              }
+              if cfg.DirectDNS == "" {
+                cfg.DirectDNS = "auto"
+              }
+              return cfg
+            }
+
+            func ParseLink(rawURI string) string {
+              raw := strings.TrimSpace(rawURI)
+              if !strings.HasPrefix(strings.ToLower(raw), "vless://") {
+                b, _ := json.Marshal(map[string]string{"error": "Link phai bat dau bang vless://"})
+                return string(b)
+              }
+              cfg := defaultConfig()
+              body := raw[8:]
+              if idx := strings.Index(body, "#"); idx >= 0 {
+                if frag, err := url.QueryUnescape(body[idx+1:]); err == nil && frag != "" {
+                  cfg.Remark = frag
+                }
+                body = body[:idx]
+              }
+              authPart := body
+              qsPart := ""
+              if idx := strings.Index(body, "?"); idx >= 0 {
+                authPart = body[:idx]
+                qsPart = body[idx+1:]
+              }
+
+              qs, _ := url.ParseQuery(qsPart)
+              if v := qs.Get("remarks"); v != "" {
+                cfg.Remark = v
+              }
+              if v := qs.Get("obfsParam"); v != "" {
+                cfg.WSHost = v
+              }
+              if v := qs.Get("host"); v != "" {
+                cfg.WSHost = v
+              }
+              if v := qs.Get("peer"); v != "" {
+                cfg.SNI = v
+              }
+              if v := qs.Get("sni"); v != "" {
+                cfg.SNI = v
+              }
+              if v := qs.Get("path"); v != "" {
+                cfg.WSPath = v
+              }
+              sec := strings.ToLower(qs.Get("security"))
+              tlsParam := strings.ToLower(qs.Get("tls"))
+              if sec == "none" || tlsParam == "0" || tlsParam == "false" {
+                cfg.TLS = false
+              } else if sec == "tls" || tlsParam == "1" || tlsParam == "true" {
+                cfg.TLS = true
+              }
+
+              if strings.Contains(authPart, "@") {
+                parts := strings.SplitN(authPart, "@", 2)
+                cfg.UUID = parts[0]
+                if h, p, err := net.SplitHostPort(parts[1]); err == nil {
+                  cfg.Address = h
+                  if pn, err := strconv.Atoi(p); err == nil {
+                    cfg.Port = pn
+                  }
+                } else {
+                  cfg.Address = parts[1]
+                }
+              } else {
+                b64 := strings.NewReplacer("-", "+", "_", "/").Replace(authPart)
+                for len(b64)%4 != 0 {
+                  b64 += "="
+                }
+                dec, err := base64.StdEncoding.DecodeString(b64)
+                if err != nil {
+                  b, _ := json.Marshal(map[string]string{"error": "Giai ma Base64 Shadowrocket that bai"})
+                  return string(b)
+                }
+                sdec := string(dec)
+                if !strings.Contains(sdec, "@") {
+                  b, _ := json.Marshal(map[string]string{"error": "Chuoi VLESS Base64 khong hop le"})
+                  return string(b)
+                }
+                parts := strings.SplitN(sdec, "@", 2)
+                uinfo := parts[0]
+                if ci := strings.Index(uinfo, ":"); ci >= 0 {
+                  cfg.UUID = uinfo[ci+1:]
+                } else {
+                  cfg.UUID = uinfo
+                }
+                if h, p, err := net.SplitHostPort(parts[1]); err == nil {
+                  cfg.Address = h
+                  if pn, err := strconv.Atoi(p); err == nil {
+                    cfg.Port = pn
+                  }
+                } else {
+                  cfg.Address = parts[1]
+                }
+              }
+
+              if _, err := parseUUIDBytes(cfg.UUID); err != nil {
+                b, _ := json.Marshal(map[string]string{"error": "UUID khong hop le: " + err.Error()})
+                return string(b)
+              }
+              cfg = normalizeConfig(cfg)
+              out, _ := json.Marshal(cfg)
+              return string(out)
+            }
+
+            func buildDNSQueryA(domain string) []byte {
               var buf []byte
-              buf = append(buf, 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+              buf = append(buf, 0x22, 0x44, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
               for _, label := range strings.Split(strings.TrimSuffix(domain, "."), ".") {
                 if len(label) == 0 || len(label) > 63 {
                   continue
@@ -523,14 +436,13 @@ workflows:
               return buf
             }
 
-            func iosParseAllDNSA(resp []byte) []string {
-              var ips []string
+            func parseFirstDNSA(resp []byte) string {
               if len(resp) < 12 {
-                return ips
+                return ""
               }
               ancount := int(binary.BigEndian.Uint16(resp[6:8]))
               if ancount == 0 {
-                return ips
+                return ""
               }
               off := 12
               qdcount := int(binary.BigEndian.Uint16(resp[4:6]))
@@ -572,569 +484,1370 @@ workflows:
                   break
                 }
                 if rtype == 1 && rdlen == 4 {
-                  ips = append(ips, net.IPv4(resp[off], resp[off+1], resp[off+2], resp[off+3]).String())
+                  return net.IPv4(resp[off], resp[off+1], resp[off+2], resp[off+3]).String()
                 }
                 off += rdlen
               }
-              return ips
+              return ""
             }
 
-            func iosProbeUDP4DNS(ctx context.Context, serverIP, domain string) ([]string, bool) {
-              d := net.Dialer{Timeout: 800 * time.Millisecond}
+            func queryUDP4DNS(ctx context.Context, serverIP, domain string) (string, bool) {
+              d := net.Dialer{Timeout: 900 * time.Millisecond}
               conn, err := d.DialContext(ctx, "udp4", net.JoinHostPort(serverIP, "53"))
               if err != nil {
-                return nil, false
+                return "", false
               }
               defer conn.Close()
-              _ = conn.SetDeadline(time.Now().Add(800 * time.Millisecond))
-              if _, err := conn.Write(iosBuildDNSQueryA(domain)); err != nil {
-                return nil, false
+              _ = conn.SetDeadline(time.Now().Add(900 * time.Millisecond))
+              if _, err := conn.Write(buildDNSQueryA(domain)); err != nil {
+                return "", false
               }
               buf := make([]byte, 512)
               n, err := conn.Read(buf)
               if err != nil || n < 12 {
-                return nil, false
+                return "", false
               }
-              ips := iosParseAllDNSA(buf[:n])
-              if len(ips) == 0 {
-                return nil, false
-              }
-              return ips, true
+              ip := parseFirstDNSA(buf[:n])
+              return ip, ip != ""
             }
 
-            func iosPickBestDirectDNS(targetDomain string) (string, []string) {
-              testDomain := strings.TrimSpace(targetDomain)
-              if testDomain == "" || net.ParseIP(testDomain) != nil {
-                testDomain = "www.speedtest.net"
+            func resolveEdgeIP(ctx context.Context, cfg VT0NConfig) (string, string, error) {
+              if ov := strings.TrimSpace(cfg.EdgeIPOverride); ov != "" {
+                if ip := net.ParseIP(ov); ip != nil {
+                  return "manual", ip.String(), nil
+                }
+              }
+              if ip := net.ParseIP(strings.TrimSpace(cfg.Address)); ip != nil {
+                return "direct-ip", ip.String(), nil
               }
 
-              iosDNSCacheMu.Lock()
-              if ent, ok := iosDNSCache[testDomain]; ok && time.Now().Before(ent.expires) {
-                iosDNSCacheMu.Unlock()
-                return ent.bestDNS, ent.ips
+              var candidates []string
+              if cfg.DirectDNS != "" && cfg.DirectDNS != "auto" && net.ParseIP(cfg.DirectDNS) != nil {
+                candidates = []string{cfg.DirectDNS, "203.113.131.1", "1.1.1.1"}
+              } else {
+                candidates = []string{"203.113.131.1", "203.113.131.2", "1.1.1.1", "8.8.8.8", "123.23.23.23"}
               }
-              iosDNSCacheMu.Unlock()
 
-              candidates := []string{
-                "203.113.131.1",
-                "203.113.131.2",
-                "1.1.1.1",
-                "8.8.8.8",
-                "123.23.23.23",
+              type res struct {
+                dns string
+                ip  string
               }
-              type probeRes struct {
-                dnsIP string
-                ips   []string
-              }
-              ctx, cancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
+              pctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
               defer cancel()
-              ch := make(chan probeRes, len(candidates))
+              ch := make(chan res, len(candidates))
               var wg sync.WaitGroup
-              for _, s := range candidates {
+              for _, srv := range candidates {
                 wg.Add(1)
-                go func(srv string) {
+                go func(s string) {
                   defer wg.Done()
-                  if ips, ok := iosProbeUDP4DNS(ctx, srv, testDomain); ok {
+                  if ip, ok := queryUDP4DNS(pctx, s, cfg.Address); ok {
                     select {
-                    case ch <- probeRes{dnsIP: srv, ips: ips}:
+                    case ch <- res{dns: s, ip: ip}:
                     default:
                     }
                   }
-                }(s)
+                }(srv)
               }
               go func() {
                 wg.Wait()
                 close(ch)
               }()
-              bestDNS := "203.113.131.1"
-              var ips []string
               select {
               case r, ok := <-ch:
-                if ok && r.dnsIP != "" {
+                if ok && r.ip != "" {
                   cancel()
-                  bestDNS = r.dnsIP
-                  ips = r.ips
+                  return r.dns, r.ip, nil
                 }
-              case <-ctx.Done():
+              case <-pctx.Done():
               }
-
-              iosDNSCacheMu.Lock()
-              iosDNSCache[testDomain] = iosDNSCacheEntry{
-                bestDNS: bestDNS,
-                ips:     ips,
-                expires: time.Now().Add(30 * time.Second),
+              ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", cfg.Address)
+              if err == nil && len(ips) > 0 {
+                return "system", ips[0].String(), nil
               }
-              iosDNSCacheMu.Unlock()
-              return bestDNS, ips
+              return "", "", fmt.Errorf("khong phan giai duoc IP cho %s", cfg.Address)
             }
 
-            func iosIsLocalDNSAlias(s string) bool {
-              low := strings.ToLower(strings.TrimSpace(s))
-              return low == "localdns" || low == "localhost" || strings.Contains(low, "localdns")
+            func setSocketTTL(tc *net.TCPConn, ttl int) error {
+              raw, err := tc.SyscallConn()
+              if err != nil {
+                return err
+              }
+              var sockErr error
+              if err := raw.Control(func(fd uintptr) {
+                sockErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TTL, ttl)
+              }); err != nil {
+                return err
+              }
+              return sockErr
             }
 
-            func iosExtractFirstProxyDomain(cfg map[string]interface{}) string {
-              outbounds, ok := cfg["outbounds"].([]interface{})
-              if !ok {
-                return ""
+            func sendSocketOOB(tc *net.TCPConn, b byte) error {
+              raw, err := tc.SyscallConn()
+              if err != nil {
+                return err
               }
-              for _, item := range outbounds {
-                ob, ok := item.(map[string]interface{})
-                if !ok {
-                  continue
+              var sockErr error
+              if err := raw.Control(func(fd uintptr) {
+                sockErr = syscall.Sendto(int(fd), []byte{b}, syscall.MSG_OOB, nil)
+              }); err != nil {
+                return err
+              }
+              return sockErr
+            }
+
+            func darwinSendfileExact(fileFd uintptr, sockFd uintptr, n int64) error {
+              length := n
+              _, _, errno := syscall.Syscall6(
+                syscall.SYS_SENDFILE,
+                fileFd,
+                sockFd,
+                0,
+                uintptr(unsafe.Pointer(&length)),
+                0,
+                0,
+              )
+              if errno != 0 && errno != syscall.EAGAIN {
+                return errno
+              }
+              return nil
+            }
+
+            func buildDecoyClientHelloExactLen(decoySNI string, targetLen int) []byte {
+              if decoySNI == "" {
+                decoySNI = "www.speedtest.net"
+              }
+              sniBytes := []byte(decoySNI)
+              sniListLen := 3 + len(sniBytes)
+              sniExtBody := make([]byte, 2+sniListLen)
+              binary.BigEndian.PutUint16(sniExtBody[0:2], uint16(sniListLen))
+              sniExtBody[2] = 0x00
+              binary.BigEndian.PutUint16(sniExtBody[3:5], uint16(len(sniBytes)))
+              copy(sniExtBody[5:], sniBytes)
+
+              var exts []byte
+              exts = append(exts, 0x00, 0x00)
+              exts = append(exts, byte(len(sniExtBody)>>8), byte(len(sniExtBody)))
+              exts = append(exts, sniExtBody...)
+              exts = append(exts, 0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03)
+              exts = append(exts, 0x00, 0x10, 0x00, 0x0b, 0x00, 0x09, 0x08)
+              exts = append(exts, []byte("http/1.1")...)
+
+              var chBody []byte
+              chBody = append(chBody, 0x03, 0x03)
+              rnd := make([]byte, 32)
+              _, _ = rand.Read(rnd)
+              chBody = append(chBody, rnd...)
+              chBody = append(chBody, 0x00)
+              chBody = append(chBody, 0x00, 0x06, 0x13, 0x01, 0xc0, 0x2f, 0xc0, 0x30)
+              chBody = append(chBody, 0x01, 0x00)
+
+              baseTotal := 5 + 4 + len(chBody) + 2 + len(exts)
+              if targetLen > baseTotal+4 {
+                padLen := targetLen - baseTotal - 4
+                exts = append(exts, 0x00, 0x15, byte(padLen>>8), byte(padLen))
+                exts = append(exts, make([]byte, padLen)...)
+              }
+
+              chBody = append(chBody, byte(len(exts)>>8), byte(len(exts)))
+              chBody = append(chBody, exts...)
+
+              var hs []byte
+              hs = append(hs, 0x01, byte(len(chBody)>>16), byte(len(chBody)>>8), byte(len(chBody)))
+              hs = append(hs, chBody...)
+
+              var rec []byte
+              rec = append(rec, 0x16, 0x03, 0x01, byte(len(hs)>>8), byte(len(hs)))
+              rec = append(rec, hs...)
+
+              if len(rec) > targetLen && targetLen > 0 {
+                return rec[:targetLen]
+              }
+              for len(rec) < targetLen {
+                rec = append(rec, 0x00)
+              }
+              return rec
+            }
+
+            func splitTLSRecordAt(record []byte, payloadSplit int) ([][]byte, bool) {
+              if len(record) < 10 || record[0] != 0x16 || record[1] != 0x03 {
+                return nil, false
+              }
+              recLen := int(binary.BigEndian.Uint16(record[3:5]))
+              if 5+recLen != len(record) || payloadSplit <= 1 || payloadSplit >= recLen-1 {
+                return nil, false
+              }
+              verMajor, verMinor := record[1], record[2]
+              payload := record[5:]
+              p1 := payload[:payloadSplit]
+              p2 := payload[payloadSplit:]
+              r1 := make([]byte, 5+len(p1))
+              r1[0], r1[1], r1[2] = 0x16, verMajor, verMinor
+              binary.BigEndian.PutUint16(r1[3:5], uint16(len(p1)))
+              copy(r1[5:], p1)
+
+              r2 := make([]byte, 5+len(p2))
+              r2[0], r2[1], r2[2] = 0x16, verMajor, verMinor
+              binary.BigEndian.PutUint16(r2[3:5], uint16(len(p2)))
+              copy(r2[5:], p2)
+              return [][]byte{r1, r2}, true
+            }
+
+            type antiDPIConn struct {
+              net.Conn
+              tc       *net.TCPConn
+              mode     string
+              sni      string
+              decoySNI string
+              lowTTL   int
+              didFirst bool
+            }
+
+            func (c *antiDPIConn) findSNIMid(p []byte) int {
+              if c.sni != "" {
+                if idx := bytes.Index(p, []byte(c.sni)); idx > 5 {
+                  return idx + len(c.sni)/2
                 }
-                proto, _ := ob["protocol"].(string)
-                if proto != "vless" && proto != "vmess" && proto != "trojan" && proto != "shadowsocks" {
-                  continue
+              }
+              if len(p) > 40 {
+                return len(p) / 2
+              }
+              return 2
+            }
+
+            func (c *antiDPIConn) Write(p []byte) (int, error) {
+              if c.didFirst || c.mode == "" || c.mode == "direct-clean" || len(p) < 12 || p[0] != 0x16 {
+                c.didFirst = true
+                return c.Conn.Write(p)
+              }
+              c.didFirst = true
+
+              mid := c.findSNIMid(p)
+              if mid < 6 {
+                mid = 6
+              }
+              if mid >= len(p)-2 {
+                mid = len(p) / 2
+              }
+
+              switch c.mode {
+              case "tlsrec-split":
+                if recs, ok := splitTLSRecordAt(p, mid-5); ok {
+                  if _, err := c.Conn.Write(recs[0]); err != nil {
+                    return 0, err
+                  }
+                  time.Sleep(2 * time.Millisecond)
+                  if _, err := c.Conn.Write(recs[1]); err != nil {
+                    return len(p) / 2, err
+                  }
+                  return len(p), nil
                 }
-                if settings, ok := ob["settings"].(map[string]interface{}); ok {
-                  if vnext, ok := settings["vnext"].([]interface{}); ok && len(vnext) > 0 {
-                    if vm, ok := vnext[0].(map[string]interface{}); ok {
-                      if addr, _ := vm["address"].(string); addr != "" && net.ParseIP(addr) == nil {
-                        return addr
-                      }
+                return c.Conn.Write(p)
+
+              case "disorder-ttl":
+                if c.tc != nil {
+                  _ = setSocketTTL(c.tc, c.lowTTL)
+                }
+                n1, err := c.Conn.Write(p[:2])
+                if err != nil {
+                  if c.tc != nil {
+                    _ = setSocketTTL(c.tc, 64)
+                  }
+                  return n1, err
+                }
+                time.Sleep(5 * time.Millisecond)
+                if c.tc != nil {
+                  _ = setSocketTTL(c.tc, 64)
+                }
+                n2, err := c.Conn.Write(p[2:])
+                return n1 + n2, err
+
+              case "tlsrec-disorder":
+                if recs, ok := splitTLSRecordAt(p, mid-5); ok {
+                  if c.tc != nil {
+                    _ = setSocketTTL(c.tc, c.lowTTL)
+                  }
+                  if _, err := c.Conn.Write(recs[0]); err != nil {
+                    if c.tc != nil {
+                      _ = setSocketTTL(c.tc, 64)
+                    }
+                    return 0, err
+                  }
+                  time.Sleep(5 * time.Millisecond)
+                  if c.tc != nil {
+                    _ = setSocketTTL(c.tc, 64)
+                  }
+                  if _, err := c.Conn.Write(recs[1]); err != nil {
+                    return len(p) / 2, err
+                  }
+                  return len(p), nil
+                }
+                return c.Conn.Write(p)
+
+              case "oob-split":
+                n1, err := c.Conn.Write(p[:mid])
+                if err != nil {
+                  return n1, err
+                }
+                if c.tc != nil {
+                  _ = sendSocketOOB(c.tc, 0x00)
+                }
+                time.Sleep(2 * time.Millisecond)
+                n2, err := c.Conn.Write(p[mid:])
+                return n1 + n2, err
+
+              case "disoob":
+                if c.tc != nil {
+                  _ = setSocketTTL(c.tc, c.lowTTL)
+                }
+                n1, err := c.Conn.Write(p[:mid])
+                if err != nil {
+                  if c.tc != nil {
+                    _ = setSocketTTL(c.tc, 64)
+                  }
+                  return n1, err
+                }
+                if c.tc != nil {
+                  _ = sendSocketOOB(c.tc, 0x00)
+                }
+                time.Sleep(5 * time.Millisecond)
+                if c.tc != nil {
+                  _ = setSocketTTL(c.tc, 64)
+                }
+                n2, err := c.Conn.Write(p[mid:])
+                return n1 + n2, err
+
+              case "decoy-sendfile":
+                if c.tc == nil {
+                  return c.Conn.Write(p)
+                }
+                tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("vt0n_sf_%d.bin", time.Now().UnixNano()))
+                f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+                if err != nil {
+                  return c.Conn.Write(p)
+                }
+                defer func() {
+                  _ = f.Close()
+                  _ = os.Remove(tmpPath)
+                }()
+                decoy := buildDecoyClientHelloExactLen(c.decoySNI, len(p))
+                if _, err := f.WriteAt(decoy, 0); err != nil {
+                  return c.Conn.Write(p)
+                }
+                _ = setSocketTTL(c.tc, c.lowTTL)
+                var sfErr error
+                rawSock, err := c.tc.SyscallConn()
+                if err == nil {
+                  _ = rawSock.Write(func(sockFd uintptr) bool {
+                    sfErr = darwinSendfileExact(f.Fd(), sockFd, int64(len(p)))
+                    return true
+                  })
+                } else {
+                  sfErr = err
+                }
+                time.Sleep(15 * time.Millisecond)
+                _ = setSocketTTL(c.tc, 64)
+                _, _ = f.WriteAt(p, 0)
+                if sfErr != nil {
+                  return c.Conn.Write(p)
+                }
+                return len(p), nil
+
+              default:
+                return c.Conn.Write(p)
+              }
+            }
+
+            type wsConn struct {
+              conn    net.Conn
+              br      *bufio.Reader
+              wmu     sync.Mutex
+              rmu     sync.Mutex
+              readBuf []byte
+              closed  int32
+            }
+
+            func dialWSOverAntiDPI(ctx context.Context, edgeIP string, cfg VT0NConfig, mode string) (*wsConn, string, error) {
+              d := net.Dialer{Timeout: 4 * time.Second}
+              rawConn, err := d.DialContext(ctx, "tcp4", net.JoinHostPort(edgeIP, strconv.Itoa(cfg.Port)))
+              if err != nil {
+                return nil, "tcp-err", err
+              }
+              tc, _ := rawConn.(*net.TCPConn)
+              if tc != nil {
+                _ = tc.SetNoDelay(true)
+              }
+              _ = rawConn.SetDeadline(time.Now().Add(6 * time.Second))
+
+              var transportConn net.Conn = rawConn
+              if cfg.TLS {
+                wrapped := &antiDPIConn{
+                  Conn:     rawConn,
+                  tc:       tc,
+                  mode:     mode,
+                  sni:      cfg.SNI,
+                  decoySNI: cfg.DecoySNI,
+                  lowTTL:   cfg.LowTTL,
+                }
+                tlsConn := tls.Client(wrapped, &tls.Config{
+                  ServerName:         cfg.SNI,
+                  NextProtos:         []string{"http/1.1"},
+                  InsecureSkipVerify: cfg.InsecureSkip,
+                  MinVersion:         tls.VersionTLS12,
+                })
+                if err := tlsConn.HandshakeContext(ctx); err != nil {
+                  _ = rawConn.Close()
+                  return nil, "tls-err", err
+                }
+                transportConn = tlsConn
+              }
+
+              keyRaw := make([]byte, 16)
+              _, _ = rand.Read(keyRaw)
+              wsKey := base64.StdEncoding.EncodeToString(keyRaw)
+              wsPath := cfg.WSPath
+              if wsPath == "" {
+                wsPath = "/"
+              }
+              req := fmt.Sprintf(
+                "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                wsPath,
+                cfg.WSHost,
+                wsKey,
+              )
+              if _, err := transportConn.Write([]byte(req)); err != nil {
+                _ = transportConn.Close()
+                return nil, "ws-write-err", err
+              }
+
+              br := bufio.NewReaderSize(transportConn, 16384)
+              statusLine, err := br.ReadString('\n')
+              if err != nil {
+                _ = transportConn.Close()
+                return nil, "ws-read-err", err
+              }
+              statusLine = strings.TrimSpace(statusLine)
+              for {
+                hdrLine, err := br.ReadString('\n')
+                if err != nil {
+                  _ = transportConn.Close()
+                  return nil, statusLine, err
+                }
+                if hdrLine == "\r\n" || hdrLine == "\n" {
+                  break
+                }
+              }
+              if !strings.Contains(statusLine, " 101 ") {
+                _ = transportConn.Close()
+                return nil, statusLine, fmt.Errorf("websocket rejected: %s", statusLine)
+              }
+              _ = transportConn.SetDeadline(time.Time{})
+              return &wsConn{conn: transportConn, br: br}, statusLine, nil
+            }
+
+            func (w *wsConn) writeFrame(opcode byte, payload []byte) error {
+              w.wmu.Lock()
+              defer w.wmu.Unlock()
+              var hdr [14]byte
+              hdr[0] = 0x80 | opcode
+              plen := len(payload)
+              n := 2
+              if plen < 126 {
+                hdr[1] = 0x80 | byte(plen)
+              } else if plen <= 65535 {
+                hdr[1] = 0x80 | 126
+                binary.BigEndian.PutUint16(hdr[2:4], uint16(plen))
+                n = 4
+              } else {
+                hdr[1] = 0x80 | 127
+                binary.BigEndian.PutUint64(hdr[2:10], uint64(plen))
+                n = 10
+              }
+              var maskKey [4]byte
+              _, _ = rand.Read(maskKey[:])
+              copy(hdr[n:n+4], maskKey[:])
+              n += 4
+
+              frame := make([]byte, n+plen)
+              copy(frame[:n], hdr[:n])
+              for i := 0; i < plen; i++ {
+                frame[n+i] = payload[i] ^ maskKey[i&3]
+              }
+              _, err := w.conn.Write(frame)
+              if err == nil {
+                atomic.AddInt64(&globalState.upBytes, int64(plen))
+              }
+              return err
+            }
+
+            func (w *wsConn) Write(p []byte) (int, error) {
+              const maxChunk = 32768
+              total := 0
+              for len(p) > 0 {
+                chunk := p
+                if len(chunk) > maxChunk {
+                  chunk = p[:maxChunk]
+                }
+                if err := w.writeFrame(0x02, chunk); err != nil {
+                  return total, err
+                }
+                total += len(chunk)
+                p = p[len(chunk):]
+              }
+              return total, nil
+            }
+
+            func (w *wsConn) Read(p []byte) (int, error) {
+              w.rmu.Lock()
+              defer w.rmu.Unlock()
+              for len(w.readBuf) == 0 {
+                b0, err := w.br.ReadByte()
+                if err != nil {
+                  return 0, err
+                }
+                b1, err := w.br.ReadByte()
+                if err != nil {
+                  return 0, err
+                }
+                opcode := b0 & 0x0F
+                masked := (b1 & 0x80) != 0
+                plen := int64(b1 & 0x7F)
+                if plen == 126 {
+                  var ext [2]byte
+                  if _, err := io.ReadFull(w.br, ext[:]); err != nil {
+                    return 0, err
+                  }
+                  plen = int64(binary.BigEndian.Uint16(ext[:]))
+                } else if plen == 127 {
+                  var ext [8]byte
+                  if _, err := io.ReadFull(w.br, ext[:]); err != nil {
+                    return 0, err
+                  }
+                  plen = int64(binary.BigEndian.Uint64(ext[:]))
+                }
+                var maskKey [4]byte
+                if masked {
+                  if _, err := io.ReadFull(w.br, maskKey[:]); err != nil {
+                    return 0, err
+                  }
+                }
+                if plen > 4*1024*1024 {
+                  return 0, errors.New("ws frame too large")
+                }
+                data := make([]byte, plen)
+                if plen > 0 {
+                  if _, err := io.ReadFull(w.br, data); err != nil {
+                    return 0, err
+                  }
+                  if masked {
+                    for i := range data {
+                      data[i] ^= maskKey[i&3]
                     }
                   }
-                  if servers, ok := settings["servers"].([]interface{}); ok && len(servers) > 0 {
-                    if sm, ok := servers[0].(map[string]interface{}); ok {
-                      if addr, _ := sm["address"].(string); addr != "" && net.ParseIP(addr) == nil {
-                        return addr
-                      }
-                    }
+                }
+                switch opcode {
+                case 0x08:
+                  _ = w.Close()
+                  return 0, io.EOF
+                case 0x09:
+                  _ = w.writeFrame(0x0A, data)
+                  continue
+                case 0x0A:
+                  continue
+                case 0x00, 0x01, 0x02:
+                  if len(data) > 0 {
+                    atomic.AddInt64(&globalState.downBytes, int64(len(data)))
+                    w.readBuf = data
                   }
                 }
               }
+              n := copy(p, w.readBuf)
+              w.readBuf = w.readBuf[n:]
+              return n, nil
+            }
+
+            func (w *wsConn) Close() error {
+              if atomic.CompareAndSwapInt32(&w.closed, 0, 1) {
+                return w.conn.Close()
+              }
+              return nil
+            }
+
+            type vlessStream struct {
+              ws       *wsConn
+              respRead bool
+              rmu      sync.Mutex
+            }
+
+            func dialVLESS(ctx context.Context, edgeIP string, cfg VT0NConfig, uuidBytes [16]byte, mode string, cmd byte, dstHost string, dstPort uint16, firstPayload []byte) (*vlessStream, error) {
+              ws, _, err := dialWSOverAntiDPI(ctx, edgeIP, cfg, mode)
+              if err != nil {
+                return nil, err
+              }
+              var hdr bytes.Buffer
+              hdr.WriteByte(0x00)
+              hdr.Write(uuidBytes[:])
+              hdr.WriteByte(0x00)
+              hdr.WriteByte(cmd)
+              var portBuf [2]byte
+              binary.BigEndian.PutUint16(portBuf[:], dstPort)
+              hdr.Write(portBuf[:])
+
+              if ip := net.ParseIP(dstHost); ip != nil {
+                if ip4 := ip.To4(); ip4 != nil {
+                  hdr.WriteByte(0x01)
+                  hdr.Write(ip4)
+                } else {
+                  hdr.WriteByte(0x03)
+                  hdr.Write(ip.To16())
+                }
+              } else {
+                hb := []byte(dstHost)
+                if len(hb) > 255 {
+                  _ = ws.Close()
+                  return nil, errors.New("domain too long")
+                }
+                hdr.WriteByte(0x02)
+                hdr.WriteByte(byte(len(hb)))
+                hdr.Write(hb)
+              }
+
+              if len(firstPayload) > 0 {
+                if cmd == 0x02 {
+                  var lb [2]byte
+                  binary.BigEndian.PutUint16(lb[:], uint16(len(firstPayload)))
+                  hdr.Write(lb[:])
+                }
+                hdr.Write(firstPayload)
+              }
+              if _, err := ws.Write(hdr.Bytes()); err != nil {
+                _ = ws.Close()
+                return nil, err
+              }
+              return &vlessStream{ws: ws}, nil
+            }
+
+            func (v *vlessStream) ensureRespHeader() error {
+              if v.respRead {
+                return nil
+              }
+              var h [2]byte
+              if _, err := io.ReadFull(v.ws, h[:]); err != nil {
+                return err
+              }
+              if h[0] != 0x00 {
+                return fmt.Errorf("invalid VLESS response version: %d", h[0])
+              }
+              if h[1] > 0 {
+                addons := make([]byte, h[1])
+                if _, err := io.ReadFull(v.ws, addons); err != nil {
+                  return err
+                }
+              }
+              v.respRead = true
+              return nil
+            }
+
+            func (v *vlessStream) Read(p []byte) (int, error) {
+              v.rmu.Lock()
+              defer v.rmu.Unlock()
+              if err := v.ensureRespHeader(); err != nil {
+                return 0, err
+              }
+              return v.ws.Read(p)
+            }
+
+            func (v *vlessStream) Write(p []byte) (int, error) {
+              return v.ws.Write(p)
+            }
+
+            func (v *vlessStream) Close() error {
+              return v.ws.Close()
+            }
+
+            func (s *coreState) handleSocksConn(client net.Conn) {
+              defer client.Close()
+              atomic.AddInt64(&s.connCount, 1)
+              defer atomic.AddInt64(&s.connCount, -1)
+
+              if tc, ok := client.(*net.TCPConn); ok {
+                _ = tc.SetNoDelay(true)
+              }
+
+              var g [2]byte
+              if _, err := io.ReadFull(client, g[:]); err != nil || g[0] != 0x05 {
+                return
+              }
+              methods := make([]byte, g[1])
+              if _, err := io.ReadFull(client, methods); err != nil {
+                return
+              }
+              if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+                return
+              }
+
+              var req [4]byte
+              if _, err := io.ReadFull(client, req[:]); err != nil || req[0] != 0x05 {
+                return
+              }
+              cmd := req[1]
+              atyp := req[3]
+              var dstHost string
+              switch atyp {
+              case 0x01:
+                var ip [4]byte
+                if _, err := io.ReadFull(client, ip[:]); err != nil {
+                  return
+                }
+                dstHost = net.IP(ip[:]).String()
+              case 0x03:
+                var lb [1]byte
+                if _, err := io.ReadFull(client, lb[:]); err != nil {
+                  return
+                }
+                db := make([]byte, lb[0])
+                if _, err := io.ReadFull(client, db); err != nil {
+                  return
+                }
+                dstHost = string(db)
+              case 0x04:
+                var ip [16]byte
+                if _, err := io.ReadFull(client, ip[:]); err != nil {
+                  return
+                }
+                dstHost = net.IP(ip[:]).String()
+              default:
+                _, _ = client.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+                return
+              }
+              var pb [2]byte
+              if _, err := io.ReadFull(client, pb[:]); err != nil {
+                return
+              }
+              dstPort := binary.BigEndian.Uint16(pb[:])
+
+              if cmd == 0x03 {
+                s.mu.Lock()
+                udpAddr := s.udpConn.LocalAddr().(*net.UDPAddr)
+                s.mu.Unlock()
+                rep := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, byte(udpAddr.Port >> 8), byte(udpAddr.Port)}
+                _, _ = client.Write(rep)
+                _, _ = io.Copy(io.Discard, client)
+                return
+              }
+              if cmd != 0x01 {
+                _, _ = client.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+                return
+              }
+
+              s.mu.Lock()
+              cfg := s.cfg
+              uuidBytes := s.uuidBytes
+              edgeIP := s.edgeIP
+              mode := s.activeMode
+              ctx := s.ctx
+              s.mu.Unlock()
+
+              vstream, err := dialVLESS(ctx, edgeIP, cfg, uuidBytes, mode, 0x01, dstHost, dstPort, nil)
+              if err != nil {
+                s.logf("[tcp-fail] %s:%d via %s(%s): %v", dstHost, dstPort, mode, edgeIP, err)
+                _, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+                return
+              }
+              defer vstream.Close()
+
+              _, _ = client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+
+              done := make(chan struct{}, 2)
+              go func() {
+                _, _ = io.Copy(vstream, client)
+                done <- struct{}{}
+              }()
+              go func() {
+                _, _ = io.Copy(client, vstream)
+                done <- struct{}{}
+              }()
+              <-done
+            }
+
+            func parseSocks5UDP(pkt []byte) (string, uint16, []byte, []byte, error) {
+              if len(pkt) < 10 || pkt[2] != 0x00 {
+                return "", 0, nil, nil, errors.New("invalid socks5 udp packet")
+              }
+              atyp := pkt[3]
+              off := 4
+              var host string
+              switch atyp {
+              case 0x01:
+                if len(pkt) < off+6 {
+                  return "", 0, nil, nil, errors.New("short ipv4 udp")
+                }
+                host = net.IP(pkt[off : off+4]).String()
+                off += 4
+              case 0x03:
+                if len(pkt) < off+1 {
+                  return "", 0, nil, nil, errors.New("short domain udp")
+                }
+                dlen := int(pkt[off])
+                off++
+                if len(pkt) < off+dlen+2 {
+                  return "", 0, nil, nil, errors.New("short domain body")
+                }
+                host = string(pkt[off : off+dlen])
+                off += dlen
+              case 0x04:
+                if len(pkt) < off+18 {
+                  return "", 0, nil, nil, errors.New("short ipv6 udp")
+                }
+                host = net.IP(pkt[off : off+16]).String()
+                off += 16
+              default:
+                return "", 0, nil, nil, errors.New("unsupported udp atyp")
+              }
+              port := binary.BigEndian.Uint16(pkt[off : off+2])
+              off += 2
+              hdr := make([]byte, off)
+              copy(hdr, pkt[:off])
+              return host, port, hdr, pkt[off:], nil
+            }
+
+            func (s *coreState) serveUDP(udpConn *net.UDPConn) {
+              buf := make([]byte, 4096)
+              for {
+                n, clientAddr, err := udpConn.ReadFromUDP(buf)
+                if err != nil {
+                  return
+                }
+                raw := make([]byte, n)
+                copy(raw, buf[:n])
+                go s.handleUDPPacket(udpConn, clientAddr, raw)
+              }
+            }
+
+            func (s *coreState) handleUDPPacket(udpConn *net.UDPConn, clientAddr *net.UDPAddr, raw []byte) {
+              host, port, hdr, payload, err := parseSocks5UDP(raw)
+              if err != nil || len(payload) == 0 {
+                return
+              }
+              if port == 443 {
+                return
+              }
+
+              s.mu.Lock()
+              cfg := s.cfg
+              uuidBytes := s.uuidBytes
+              edgeIP := s.edgeIP
+              mode := s.activeMode
+              ctx := s.ctx
+              s.mu.Unlock()
+
+              if port == 53 {
+                dnsHost := host
+                if dnsHost == "" || dnsHost == "172.19.0.1" {
+                  dnsHost = "1.1.1.1"
+                }
+                tcpDNS := make([]byte, 2+len(payload))
+                binary.BigEndian.PutUint16(tcpDNS[0:2], uint16(len(payload)))
+                copy(tcpDNS[2:], payload)
+                dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+                defer cancel()
+                vs, err := dialVLESS(dctx, edgeIP, cfg, uuidBytes, mode, 0x01, dnsHost, 53, tcpDNS)
+                if err != nil {
+                  return
+                }
+                defer vs.Close()
+                var lenBuf [2]byte
+                if _, err := io.ReadFull(vs, lenBuf[:]); err != nil {
+                  return
+                }
+                rlen := int(binary.BigEndian.Uint16(lenBuf[:]))
+                if rlen <= 0 || rlen > 4096 {
+                  return
+                }
+                ans := make([]byte, rlen)
+                if _, err := io.ReadFull(vs, ans); err != nil {
+                  return
+                }
+                out := make([]byte, len(hdr)+len(ans))
+                copy(out, hdr)
+                copy(out[len(hdr):], ans)
+                _, _ = udpConn.WriteToUDP(out, clientAddr)
+                return
+              }
+
+              dctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+              defer cancel()
+              vs, err := dialVLESS(dctx, edgeIP, cfg, uuidBytes, mode, 0x02, host, port, payload)
+              if err != nil {
+                return
+              }
+              defer vs.Close()
+              var lb [2]byte
+              if _, err := io.ReadFull(vs, lb[:]); err != nil {
+                return
+              }
+              rlen := int(binary.BigEndian.Uint16(lb[:]))
+              if rlen <= 0 || rlen > 4096 {
+                return
+              }
+              ans := make([]byte, rlen)
+              if _, err := io.ReadFull(vs, ans); err != nil {
+                return
+              }
+              out := make([]byte, len(hdr)+len(ans))
+              copy(out, hdr)
+              copy(out[len(hdr):], ans)
+              _, _ = udpConn.WriteToUDP(out, clientAddr)
+            }
+
+            func runAllModeProbes(ctx context.Context, cfg VT0NConfig) ProbeReport {
+              cfg = normalizeConfig(cfg)
+              dnsUsed, edgeIP, err := resolveEdgeIP(ctx, cfg)
+              if err != nil {
+                return ProbeReport{Error: err.Error()}
+              }
+              modes := []string{
+                "tlsrec-split",
+                "disorder-ttl",
+                "tlsrec-disorder",
+                "oob-split",
+                "disoob",
+                "decoy-sendfile",
+                "direct-clean",
+              }
+              if !cfg.TLS {
+                modes = []string{"direct-clean"}
+              }
+              results := make([]ProbeItem, len(modes))
+              var wg sync.WaitGroup
+              for i, m := range modes {
+                wg.Add(1)
+                go func(idx int, mode string) {
+                  defer wg.Done()
+                  start := time.Now()
+                  pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+                  defer cancel()
+                  ws, status, derr := dialWSOverAntiDPI(pctx, edgeIP, cfg, mode)
+                  ms := time.Since(start).Milliseconds()
+                  if derr == nil && ws != nil {
+                    _ = ws.Close()
+                    results[idx] = ProbeItem{Mode: mode, OK: true, MS: ms, Detail: status}
+                  } else {
+                    det := status
+                    if derr != nil {
+                      det = derr.Error()
+                    }
+                    results[idx] = ProbeItem{Mode: mode, OK: false, MS: ms, Detail: det}
+                  }
+                }(i, m)
+              }
+              wg.Wait()
+
+              winner := ""
+              bestMS := int64(1<<62 - 1)
+              for _, r := range results {
+                if r.OK && r.MS < bestMS {
+                  bestMS = r.MS
+                  winner = r.Mode
+                }
+              }
+              return ProbeReport{
+                DNS:     dnsUsed,
+                EdgeIP:  edgeIP,
+                Winner:  winner,
+                Results: results,
+              }
+            }
+
+            func ProbeModes(configJSON string) string {
+              var cfg VT0NConfig
+              if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+                b, _ := json.Marshal(ProbeReport{Error: "JSON cau hinh khong hop le: " + err.Error()})
+                return string(b)
+              }
+              ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+              defer cancel()
+              rep := runAllModeProbes(ctx, cfg)
+              b, _ := json.Marshal(rep)
+              return string(b)
+            }
+
+            func StartCore(configJSON string, logPath string) string {
+              StopCore()
+
+              var cfg VT0NConfig
+              if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
+                return "Loi doc cau hinh JSON: " + err.Error()
+              }
+              cfg = normalizeConfig(cfg)
+              uuidBytes, err := parseUUIDBytes(cfg.UUID)
+              if err != nil {
+                return "Loi UUID: " + err.Error()
+              }
+
+              globalState.mu.Lock()
+              if logPath != "" {
+                _ = os.MkdirAll(filepath.Dir(logPath), 0755)
+                if f, lerr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); lerr == nil {
+                  globalState.logFile = f
+                }
+              }
+              ctx, cancel := context.WithCancel(context.Background())
+              globalState.ctx = ctx
+              globalState.cancel = cancel
+              globalState.cfg = cfg
+              globalState.uuidBytes = uuidBytes
+              atomic.StoreInt64(&globalState.upBytes, 0)
+              atomic.StoreInt64(&globalState.downBytes, 0)
+              globalState.mu.Unlock()
+
+              globalState.logf("[VT0N] Starting core: %s:%d TLS=%v SNI=%s Host=%s Path=%s Mode=%s TTL=%d",
+                cfg.Address, cfg.Port, cfg.TLS, cfg.SNI, cfg.WSHost, cfg.WSPath, cfg.AntiDPIMode, cfg.LowTTL)
+
+              dnsUsed := ""
+              edgeIP := ""
+              chosenMode := cfg.AntiDPIMode
+
+              if chosenMode == "auto" {
+                rep := runAllModeProbes(ctx, cfg)
+                if rep.Error != "" {
+                  globalState.logf("[VT0N] Probe DNS failed: %s", rep.Error)
+                  StopCore()
+                  return rep.Error
+                }
+                dnsUsed = rep.DNS
+                edgeIP = rep.EdgeIP
+                for _, item := range rep.Results {
+                  globalState.logf("[VT0N-probe] %-16s -> ok=%v (%dms) %s", item.Mode, item.OK, item.MS, item.Detail)
+                }
+                if rep.Winner != "" {
+                  chosenMode = rep.Winner
+                  globalState.logf("[VT0N] Selected fastest winning mode: %s", chosenMode)
+                } else {
+                  chosenMode = "tlsrec-disorder"
+                  globalState.logf("[VT0N] No mode returned 101 in probe -> fallback: %s", chosenMode)
+                }
+              } else {
+                var rerr error
+                dnsUsed, edgeIP, rerr = resolveEdgeIP(ctx, cfg)
+                if rerr != nil {
+                  globalState.logf("[VT0N] DNS resolve error: %v", rerr)
+                  StopCore()
+                  return rerr.Error()
+                }
+                globalState.logf("[VT0N] Resolved %s -> %s via %s (mode=%s)", cfg.Address, edgeIP, dnsUsed, chosenMode)
+              }
+
+              tcpLn, err := net.Listen("tcp4", cfg.SocksAddr)
+              if err != nil {
+                globalState.logf("[VT0N] Listen SOCKS5 %s failed: %v", cfg.SocksAddr, err)
+                StopCore()
+                return "Khong mo duoc cong SOCKS5: " + err.Error()
+              }
+              udpLn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+              if err != nil {
+                _ = tcpLn.Close()
+                StopCore()
+                return "Khong mo duoc cong UDP relay: " + err.Error()
+              }
+
+              globalState.mu.Lock()
+              globalState.tcpLn = tcpLn
+              globalState.udpConn = udpLn
+              globalState.directDNS = dnsUsed
+              globalState.edgeIP = edgeIP
+              globalState.activeMode = chosenMode
+              globalState.running = true
+              globalState.mu.Unlock()
+
+              globalState.logf("[VT0N] READY! SOCKS5=%s Edge=%s:%d Mode=%s", cfg.SocksAddr, edgeIP, cfg.Port, chosenMode)
+
+              go globalState.serveUDP(udpLn)
+              go func() {
+                for {
+                  c, err := tcpLn.Accept()
+                  if err != nil {
+                    return
+                  }
+                  go globalState.handleSocksConn(c)
+                }
+              }()
+
               return ""
             }
 
-            func iosLogSanitizedSummary(cfg map[string]interface{}, bestDNS string, resolvedIPs []string) {
-              var parts []string
-              parts = append(parts, fmt.Sprintf("[ios-netfix] directDNS=%s resolved=%v", bestDNS, resolvedIPs))
-              if outbounds, ok := cfg["outbounds"].([]interface{}); ok {
-                for _, item := range outbounds {
-                  ob, ok := item.(map[string]interface{})
-                  if !ok {
-                    continue
-                  }
-                  tag, _ := ob["tag"].(string)
-                  proto, _ := ob["protocol"].(string)
-                  summary := fmt.Sprintf("ob[%s:%s]", tag, proto)
-                  if ss, ok := ob["streamSettings"].(map[string]interface{}); ok && ss != nil {
-                    netType, _ := ss["network"].(string)
-                    sec, _ := ss["security"].(string)
-                    if netType != "" || sec != "" {
-                      summary += fmt.Sprintf("(%s/%s)", netType, sec)
-                    }
-                    if tlsMap, ok := ss["tlsSettings"].(map[string]interface{}); ok && tlsMap != nil {
-                      sni, _ := tlsMap["serverName"].(string)
-                      fp, _ := tlsMap["fingerprint"].(string)
-                      alpn := tlsMap["alpn"]
-                      summary += fmt.Sprintf("{sni=%s,fp=%s,alpn=%v", sni, fp, alpn)
-                      for k, v := range tlsMap {
-                        if strings.Contains(strings.ToLower(k), "spoof") || strings.Contains(strings.ToLower(k), "fake") {
-                          summary += fmt.Sprintf(",%s=%v", k, v)
-                        }
-                      }
-                      summary += "}"
-                    }
-                    if wsMap, ok := ss["wsSettings"].(map[string]interface{}); ok && wsMap != nil {
-                      h, _ := wsMap["host"].(string)
-                      p, _ := wsMap["path"].(string)
-                      summary += fmt.Sprintf("{wsHost=%s,path=%s}", h, p)
-                    }
-                    if sockopt, ok := ss["sockopt"].(map[string]interface{}); ok && sockopt != nil {
-                      if dp, _ := sockopt["dialerProxy"].(string); dp != "" {
-                        summary += fmt.Sprintf("{dialerProxy=%s}", dp)
-                      }
-                    }
-                    if fm, ok := ss["finalmask"]; ok && fm != nil {
-                      if fb, err := json.Marshal(fm); err == nil {
-                        summary += fmt.Sprintf("{finalmask=%s}", string(fb))
-                      }
-                    }
-                  }
-                  if settings, ok := ob["settings"].(map[string]interface{}); ok && settings != nil {
-                    if frag, ok := settings["fragment"]; ok && frag != nil {
-                      if fb, err := json.Marshal(frag); err == nil {
-                        summary += fmt.Sprintf("{fragment=%s}", string(fb))
-                      }
-                    }
-                    if noises, ok := settings["noises"]; ok && noises != nil {
-                      if nb, err := json.Marshal(noises); err == nil {
-                        summary += fmt.Sprintf("{noises=%s}", string(nb))
-                      }
-                    }
-                  }
-                  parts = append(parts, summary)
-                }
+            func StopCore() {
+              globalState.mu.Lock()
+              if globalState.cancel != nil {
+                globalState.cancel()
+                globalState.cancel = nil
               }
-              line := strings.Join(parts, " | ") + "\n"
-              fmt.Print(line)
-              if logObj, ok := cfg["log"].(map[string]interface{}); ok && logObj != nil {
-                for _, key := range []string{"error", "access"} {
-                  if lp, _ := logObj[key].(string); lp != "" && lp != "none" && lp != "stdout" && lp != "stderr" {
-                    if f, err := os.OpenFile(lp, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); err == nil {
-                      _, _ = f.WriteString(time.Now().Format("2006/01/02 15:04:05 ") + line)
-                      _ = f.Close()
-                      break
-                    }
-                  }
-                }
+              if globalState.tcpLn != nil {
+                _ = globalState.tcpLn.Close()
+                globalState.tcpLn = nil
               }
+              if globalState.udpConn != nil {
+                _ = globalState.udpConn.Close()
+                globalState.udpConn = nil
+              }
+              globalState.running = false
+              globalState.mu.Unlock()
+
+              globalState.logMu.Lock()
+              if globalState.logFile != nil {
+                _ = globalState.logFile.Close()
+                globalState.logFile = nil
+              }
+              globalState.logMu.Unlock()
             }
 
-            func sanitizeIOSConfigBytes(raw []byte) []byte {
-              var cfg map[string]interface{}
-              if err := json.Unmarshal(raw, &cfg); err != nil || cfg == nil {
-                return raw
-              }
+            func IsRunning() bool {
+              globalState.mu.Lock()
+              defer globalState.mu.Unlock()
+              return globalState.running
+            }
 
-              proxyDomain := iosExtractFirstProxyDomain(cfg)
-              bestDNS, resolvedIPs := iosPickBestDirectDNS(proxyDomain)
-              firstIP := ""
-              if len(resolvedIPs) > 0 {
-                firstIP = resolvedIPs[0]
+            func GetStats() string {
+              globalState.mu.Lock()
+              st := EngineStats{
+                Running:    globalState.running,
+                UpBytes:    atomic.LoadInt64(&globalState.upBytes),
+                DownBytes:  atomic.LoadInt64(&globalState.downBytes),
+                ActiveMode: globalState.activeMode,
+                DirectDNS:  globalState.directDNS,
+                EdgeIP:     globalState.edgeIP,
+                Conns:      atomic.LoadInt64(&globalState.connCount),
               }
+              globalState.mu.Unlock()
+              b, _ := json.Marshal(st)
+              return string(b)
+            }
 
-              // 1. Sua loi khoa chet DNS localdns tren iOS
-              dnsObj, ok := cfg["dns"].(map[string]interface{})
-              if !ok || dnsObj == nil {
-                dnsObj = map[string]interface{}{}
-                cfg["dns"] = dnsObj
+            func CheckProxyIP(socksAddr string) string {
+              if socksAddr == "" {
+                socksAddr = "127.0.0.1:10808"
               }
-
-              hosts, ok := dnsObj["hosts"].(map[string]interface{})
-              if !ok || hosts == nil {
-                hosts = map[string]interface{}{}
-                dnsObj["hosts"] = hosts
-              }
-              hosts["localdns"] = bestDNS
-              if _, exists := hosts["one.one.one.one"]; !exists {
-                hosts["one.one.one.one"] = "1.1.1.1"
-              }
-              if _, exists := hosts["dns.google"]; !exists {
-                hosts["dns.google"] = "8.8.8.8"
-              }
-              if proxyDomain != "" && firstIP != "" {
-                hosts[proxyDomain] = firstIP
-              }
-
-              if qs, _ := dnsObj["queryStrategy"].(string); qs == "" {
-                dnsObj["queryStrategy"] = "UseIPv4"
-              }
-
-              if servers, ok := dnsObj["servers"].([]interface{}); ok {
-                for i, item := range servers {
-                  switch s := item.(type) {
-                  case string:
-                    if iosIsLocalDNSAlias(s) {
-                      servers[i] = bestDNS
-                    }
-                  case map[string]interface{}:
-                    if addr, ok := s["address"].(string); ok && iosIsLocalDNSAlias(addr) {
-                      s["address"] = bestDNS
-                      if _, hasPort := s["port"]; !hasPort {
-                        s["port"] = 53
-                      }
-                      s["queryStrategy"] = "UseIPv4"
-                    }
-                  }
-                }
-              }
-
-              if routing, ok := cfg["routing"].(map[string]interface{}); ok {
-                if rules, ok := routing["rules"].([]interface{}); ok {
-                  for _, r := range rules {
-                    rm, ok := r.(map[string]interface{})
-                    if !ok {
-                      continue
-                    }
-                    if doms, ok := rm["domain"].([]interface{}); ok {
-                      kept := make([]interface{}, 0, len(doms))
-                      replaced := false
-                      for _, d := range doms {
-                        if ds, ok := d.(string); ok && iosIsLocalDNSAlias(ds) {
-                          replaced = true
-                          continue
-                        }
-                        kept = append(kept, d)
-                      }
-                      if replaced {
-                        if len(kept) > 0 {
-                          rm["domain"] = kept
-                        } else {
-                          delete(rm, "domain")
-                          rm["ip"] = []interface{}{bestDNS}
-                        }
-                      }
-                    }
-                  }
-                  dnsTag, _ := dnsObj["tag"].(string)
-                  if dnsTag != "" {
-                    directDNSRule := map[string]interface{}{
-                      "type":        "field",
-                      "inboundTag":  []interface{}{dnsTag},
-                      "ip":          []interface{}{bestDNS},
-                      "port":        "53",
-                      "network":     "udp",
-                      "outboundTag": "direct",
-                    }
-                    routing["rules"] = append([]interface{}{directDNSRule}, rules...)
-                  }
-                }
-              }
-
-              // 2. Bao toan 100% Auto Spoof SNI, fragment (50-100 / 10-20), dialerProxy, finalmask & fingerprint goc!
-              //    Chi xoa allowInsecure (da bi loai khoi Xray 26.x) va chuan hoa ALPN http/1.1 + wsSettings.host.
-              if outbounds, ok := cfg["outbounds"].([]interface{}); ok {
-                for _, item := range outbounds {
-                  ob, ok := item.(map[string]interface{})
-                  if !ok {
-                    continue
-                  }
-                  ss, ok := ob["streamSettings"].(map[string]interface{})
-                  if !ok || ss == nil {
-                    continue
-                  }
-                  netType, _ := ss["network"].(string)
-                  sec, _ := ss["security"].(string)
-                  if tlsMap, ok := ss["tlsSettings"].(map[string]interface{}); ok && tlsMap != nil {
-                    delete(tlsMap, "allowInsecure")
-                    if strings.EqualFold(netType, "ws") && strings.EqualFold(sec, "tls") {
-                      tlsMap["alpn"] = []interface{}{"http/1.1"}
-                    }
-                  }
-                  if wsMap, ok := ss["wsSettings"].(map[string]interface{}); ok && wsMap != nil {
-                    curHost, _ := wsMap["host"].(string)
-                    if hdrs, ok := wsMap["headers"].(map[string]interface{}); ok && hdrs != nil {
-                      for k, v := range hdrs {
-                        if strings.EqualFold(k, "host") {
-                          if hs, ok := v.(string); ok && hs != "" && curHost == "" {
-                            curHost = hs
-                            wsMap["host"] = curHost
-                          }
-                          delete(hdrs, k)
-                        }
-                      }
-                      if len(hdrs) == 0 {
-                        delete(wsMap, "headers")
-                      }
-                    }
-                  }
-                }
-              }
-
-              iosLogSanitizedSummary(cfg, bestDNS, resolvedIPs)
-
-              out, err := json.Marshal(cfg)
+              start := time.Now()
+              conn, err := net.DialTimeout("tcp4", socksAddr, 3*time.Second)
               if err != nil {
-                return raw
+                b, _ := json.Marshal(map[string]interface{}{"ok": false, "error": "Chua bat VPN/SOCKS5: " + err.Error()})
+                return string(b)
               }
-              return out
-            }
+              defer conn.Close()
+              _ = conn.SetDeadline(time.Now().Add(7 * time.Second))
 
-            func sanitizeIOSConfigStr(raw string) string {
-              return string(sanitizeIOSConfigBytes([]byte(raw)))
-            }
-
-            func sanitizeIOSConfigReader(r io.Reader) io.Reader {
-              if r == nil {
-                return r
+              if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+                b, _ := json.Marshal(map[string]interface{}{"ok": false, "error": err.Error()})
+                return string(b)
               }
-              b, err := io.ReadAll(r)
-              if err != nil {
-                return r
+              var g [2]byte
+              if _, err := io.ReadFull(conn, g[:]); err != nil || g[0] != 0x05 || g[1] != 0x00 {
+                b, _ := json.Marshal(map[string]interface{}{"ok": false, "error": "SOCKS5 auth loi"})
+                return string(b)
               }
-              return bytes.NewReader(sanitizeIOSConfigBytes(b))
-            }
-
-            func sanitizeIOSConfigAny(v interface{}) interface{} {
-              switch x := v.(type) {
-              case string:
-                return sanitizeIOSConfigStr(x)
-              case []byte:
-                return sanitizeIOSConfigBytes(x)
-              case io.Reader:
-                return sanitizeIOSConfigReader(x)
-              default:
-                return v
+              target := "api.ipify.org"
+              req := []byte{0x05, 0x01, 0x00, 0x03, byte(len(target))}
+              req = append(req, []byte(target)...)
+              req = append(req, 0x00, 0x50)
+              if _, err := conn.Write(req); err != nil {
+                b, _ := json.Marshal(map[string]interface{}{"ok": false, "error": err.Error()})
+                return string(b)
               }
+              var rep [10]byte
+              if _, err := io.ReadFull(conn, rep[:]); err != nil || rep[1] != 0x00 {
+                b, _ := json.Marshal(map[string]interface{}{"ok": false, "error": "Proxy ket noi api.ipify.org that bai"})
+                return string(b)
+              }
+              httpReq := "GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n"
+              if _, err := conn.Write([]byte(httpReq)); err != nil {
+                b, _ := json.Marshal(map[string]interface{}{"ok": false, "error": err.Error()})
+                return string(b)
+              }
+              respBytes, _ := io.ReadAll(conn)
+              respStr := string(respBytes)
+              parts := strings.SplitN(respStr, "\r\n\r\n", 2)
+              if len(parts) < 2 || strings.TrimSpace(parts[1]) == "" {
+                b, _ := json.Marshal(map[string]interface{}{"ok": false, "error": "Khong nhan duoc IP tu proxy"})
+                return string(b)
+              }
+              ip := strings.TrimSpace(parts[1])
+              ms := time.Since(start).Milliseconds()
+              b, _ := json.Marshal(map[string]interface{}{"ok": true, "ip": ip, "ms": ms})
+              return string(b)
             }
           """).lstrip()
+          open(os.path.join(go_dir, "engine.go"), "w", encoding="utf-8").write(engine_go)
 
-          ios_netfix_go = ios_netfix_template.replace("__PKG_NAME__", pkg_name)
-          open(os.path.join(bridge_dir, "ios_netfix.go"), "w", encoding="utf-8").write(ios_netfix_go)
-
-          def wrap_arg(src, call_prefix, wrapper):
-              out = []
-              i = 0
-              count = 0
-              n = len(src)
-              plen = len(call_prefix)
-              while i < n:
-                  idx = src.find(call_prefix, i)
-                  if idx < 0:
-                      out.append(src[i:])
-                      break
-                  out.append(src[i:idx + plen])
-                  j = idx + plen
-                  if src[j:].startswith(wrapper + "("):
-                      i = j
-                      continue
-                  depth = 1
-                  in_str = None
-                  esc = False
-                  while j < n and depth > 0:
-                      ch = src[j]
-                      if in_str:
-                          if esc:
-                              esc = False
-                          elif ch == "\\" and in_str != "`":
-                              esc = True
-                          elif ch == in_str:
-                              in_str = None
-                      else:
-                          if ch in ('"', "'", "`"):
-                              in_str = ch
-                          elif ch == "(":
-                              depth += 1
-                          elif ch == ")":
-                              depth -= 1
-                              if depth == 0:
-                                  break
-                      j += 1
-                  arg = src[idx + plen:j]
-                  out.append(f"{wrapper}({arg})")
-                  i = j
-                  count += 1
-              return "".join(out), count
-
-          total_hooks = 0
-          for fn in go_files:
-              fp = os.path.join(bridge_dir, fn)
-              src = open(fp, "r", encoding="utf-8").read()
-              orig = src
-              for prefix, wrap in [
-                  ("serial.LoadJSONConfig(", "sanitizeIOSConfigReader"),
-                  ("conf.DecodeJSONConfig(", "sanitizeIOSConfigReader"),
-                  ('core.LoadConfig("json",', "sanitizeIOSConfigAny"),
-                  ('core.StartInstance("json",', "sanitizeIOSConfigBytes"),
-              ]:
-                  src, c = wrap_arg(src, prefix, wrap)
-                  if c:
-                      print(f"Hooked {prefix} ({c}x) in {fn}")
-                      total_hooks += c
-              if src != orig:
-                  open(fp, "w", encoding="utf-8").write(src)
-
-          assert total_hooks > 0, "Could not locate Xray config loader call in go-bridge/*.go"
-          print(f"GO-BRIDGE NATIVE-PRESERVE PATCH COMPLETE (total_hooks={total_hooks})")
-
-          test_template = textwrap.dedent(r"""
-            package __PKG_NAME__
+          test_go = textwrap.dedent(r"""
+            package vt0ncore
 
             import (
+              "bufio"
               "bytes"
+              "crypto/ecdsa"
+              "crypto/elliptic"
+              "crypto/rand"
+              "crypto/sha1"
+              "crypto/tls"
+              "crypto/x509"
+              "crypto/x509/pkix"
+              "encoding/base64"
+              "encoding/binary"
               "encoding/json"
+              "io"
+              "math/big"
+              "net"
               "strings"
               "testing"
-
-              "__XRAY_MOD__/infra/conf/serial"
+              "time"
             )
 
-            func TestIOSNetFixPreserveNativeSpoof(t *testing.T) {
-              sample := `{
-                "log": {"loglevel": "warning"},
-                "dns": {
-                  "tag": "dns-in",
-                  "servers": [
-                    {"address": "localdns", "port": 53, "domains": ["domain:speedtest.net"]},
-                    "https://one.one.one.one/dns-query",
-                    "https://dns.google/dns-query"
-                  ]
-                },
-                "inbounds": [
-                  {"tag": "socks", "port": 10808, "listen": "127.0.0.1", "protocol": "socks", "settings": {"udp": true}}
-                ],
-                "outbounds": [
-                  {
-                    "tag": "proxy",
-                    "protocol": "vless",
-                    "settings": {
-                      "vnext": [{
-                        "address": "www.speedtest.net",
-                        "port": 443,
-                        "users": [{"id": "00000000-0000-4000-8000-000000000000", "encryption": "none"}]
-                      }]
-                    },
-                    "streamSettings": {
-                      "network": "ws",
-                      "security": "tls",
-                      "tlsSettings": {"serverName": "vt.cloudvdt.site", "fingerprint": "chrome", "allowInsecure": true, "alpn": ["h2", "http/1.1"]},
-                      "wsSettings": {"path": "/", "headers": {"Host": "vt.cloudvdt.site"}},
-                      "sockopt": {"dialerProxy": "fragment"}
-                    }
-                  },
-                  {
-                    "tag": "fragment",
-                    "protocol": "freedom",
-                    "settings": {
-                      "fragment": {"packets": "tlshello", "length": "50-100", "interval": "10-20"}
-                    },
-                    "streamSettings": {"sockopt": {"tcpNoDelay": true}}
-                  },
-                  {"tag": "direct", "protocol": "freedom"}
-                ],
-                "routing": {
-                  "rules": [
-                    {"type": "field", "domain": ["localdns"], "outboundTag": "direct"}
-                  ]
-                }
-              }`
+            func makeSelfSignedCert(t *testing.T, dnsName string) tls.Certificate {
+              t.Helper()
+              priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+              if err != nil {
+                t.Fatal(err)
+              }
+              tmpl := x509.Certificate{
+                SerialNumber: big.NewInt(1),
+                Subject:      pkix.Name{CommonName: dnsName},
+                NotBefore:    time.Now().Add(-time.Hour),
+                NotAfter:     time.Now().Add(24 * time.Hour),
+                KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+                ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+                DNSNames:     []string{dnsName},
+              }
+              der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+              if err != nil {
+                t.Fatal(err)
+              }
+              return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+            }
 
-              fixed := sanitizeIOSConfigStr(sample)
-              if strings.Contains(strings.ToLower(fixed), `"address":"localdns"`) {
-                t.Fatalf("localdns was not replaced: %s", fixed)
+            func startMockVLESSServer(t *testing.T, expectedUUID [16]byte) (int, func()) {
+              t.Helper()
+              cert := makeSelfSignedCert(t, "vt.cloudvdt.site")
+              ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+                Certificates: []tls.Certificate{cert},
+                NextProtos:   []string{"http/1.1"},
+              })
+              if err != nil {
+                t.Fatal(err)
               }
-              if strings.Contains(fixed, `"allowInsecure"`) {
-                t.Fatalf("allowInsecure was not stripped: %s", fixed)
+              go func() {
+                for {
+                  c, err := ln.Accept()
+                  if err != nil {
+                    return
+                  }
+                  go func(conn net.Conn) {
+                    defer conn.Close()
+                    br := bufio.NewReader(conn)
+                    var wsKey string
+                    for {
+                      line, err := br.ReadString('\n')
+                      if err != nil {
+                        return
+                      }
+                      if strings.HasPrefix(strings.ToLower(line), "sec-websocket-key:") {
+                        wsKey = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+                      }
+                      if line == "\r\n" || line == "\n" {
+                        break
+                      }
+                    }
+                    h := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+                    acc := base64.StdEncoding.EncodeToString(h[:])
+                    _, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acc + "\r\n\r\n"))
+
+                    var fh [2]byte
+                    if _, err := io.ReadFull(br, fh[:]); err != nil {
+                      return
+                    }
+                    plen := int(fh[1] & 0x7F)
+                    if plen == 126 {
+                      var ext [2]byte
+                      _, _ = io.ReadFull(br, ext[:])
+                      plen = int(binary.BigEndian.Uint16(ext[:]))
+                    }
+                    var mk [4]byte
+                    _, _ = io.ReadFull(br, mk[:])
+                    payload := make([]byte, plen)
+                    _, _ = io.ReadFull(br, payload)
+                    for i := range payload {
+                      payload[i] ^= mk[i&3]
+                    }
+                    if len(payload) < 22 || payload[0] != 0x00 || !bytes.Equal(payload[1:17], expectedUUID[:]) {
+                      return
+                    }
+                    respBody := append([]byte{0x00, 0x00}, []byte("HTTP/1.1 200 OK\r\n\r\n1.2.3.4")...)
+                    out := []byte{0x82, byte(len(respBody))}
+                    out = append(out, respBody...)
+                    _, _ = conn.Write(out)
+                  }(c)
+                }
+              }()
+              return ln.Addr().(*net.TCPAddr).Port, func() { _ = ln.Close() }
+            }
+
+            func TestParseShadowrocketLinkAndEndToEndVLESS(t *testing.T) {
+              rawAuth := base64.StdEncoding.EncodeToString([]byte("none:11111111-2222-3333-4444-555555555555@www.speedtest.net:443"))
+              uri := "vless://" + rawAuth + "?obfs=websocket&obfsParam=vt.cloudvdt.site&path=/&remarks=VT0N&tls=1&peer=vt.cloudvdt.site&udp=1&fingerprint=chrome"
+              parsedJSON := ParseLink(uri)
+              var cfg VT0NConfig
+              if err := json.Unmarshal([]byte(parsedJSON), &cfg); err != nil {
+                t.Fatalf("ParseLink invalid json: %v", err)
               }
-              var parsed map[string]interface{}
-              if err := json.Unmarshal([]byte(fixed), &parsed); err != nil {
-                t.Fatalf("invalid json: %v", err)
+              if cfg.Address != "www.speedtest.net" || cfg.Port != 443 || cfg.SNI != "vt.cloudvdt.site" || cfg.WSHost != "vt.cloudvdt.site" || !cfg.TLS {
+                t.Fatalf("ParseLink mismatch: %+v", cfg)
               }
-              obs := parsed["outbounds"].([]interface{})
-              proxyOb := obs[0].(map[string]interface{})
-              ss := proxyOb["streamSettings"].(map[string]interface{})
-              so := ss["sockopt"].(map[string]interface{})
-              if so["dialerProxy"] != "fragment" {
-                t.Fatalf("native dialerProxy was modified: %v", so["dialerProxy"])
+              t.Logf("PARSE SHADOWROCKET LINK PASS: addr=%s:%d sni=%s wsHost=%s", cfg.Address, cfg.Port, cfg.SNI, cfg.WSHost)
+
+              ub, _ := parseUUIDBytes(cfg.UUID)
+              port, cleanup := startMockVLESSServer(t, ub)
+              defer cleanup()
+
+              for _, mode := range []string{"tlsrec-split", "oob-split", "direct-clean"} {
+                testCfg := VT0NConfig{
+                  UUID:           cfg.UUID,
+                  Address:        "127.0.0.1",
+                  EdgeIPOverride: "127.0.0.1",
+                  Port:           port,
+                  TLS:            true,
+                  SNI:            "vt.cloudvdt.site",
+                  WSHost:         "vt.cloudvdt.site",
+                  WSPath:         "/",
+                  DecoySNI:       "www.speedtest.net",
+                  AntiDPIMode:    mode,
+                  LowTTL:         3,
+                  SocksAddr:      "127.0.0.1:19808",
+                  InsecureSkip:   true,
+                }
+                b, _ := json.Marshal(testCfg)
+                if errMsg := StartCore(string(b), ""); errMsg != "" {
+                  t.Fatalf("StartCore(%s) failed: %s", mode, errMsg)
+                }
+                ipRes := CheckProxyIP("127.0.0.1:19808")
+                StopCore()
+                var r map[string]interface{}
+                _ = json.Unmarshal([]byte(ipRes), &r)
+                if ok, _ := r["ok"].(bool); !ok || r["ip"] != "1.2.3.4" {
+                  t.Fatalf("End-to-end SOCKS5->VLESS(%s) failed: %s", mode, ipRes)
+                }
+                t.Logf("END-TO-END VLESS+WS+TLS PASS (%s): %s", mode, ipRes)
               }
-              tlsMap := ss["tlsSettings"].(map[string]interface{})
-              if tlsMap["fingerprint"] != "chrome" {
-                t.Fatalf("native fingerprint was modified: %v", tlsMap["fingerprint"])
-              }
-              pbCfg, err := serial.LoadJSONConfig(bytes.NewReader([]byte(fixed)))
-              if err != nil || pbCfg == nil {
-                t.Fatalf("Xray serial.LoadJSONConfig rejected sanitized config: %v", err)
-              }
-              t.Logf("NATIVE PRESERVE + XRAY LOAD PASS: %d outbounds, dialerProxy=%v, fp=%v", len(pbCfg.Outbound), so["dialerProxy"], tlsMap["fingerprint"])
             }
           """).lstrip()
-
-          test_go = test_template.replace("__PKG_NAME__", pkg_name).replace("__XRAY_MOD__", xray_mod)
-          open(os.path.join(bridge_dir, "ios_netfix_test.go"), "w", encoding="utf-8").write(test_go)
+          open(os.path.join(go_dir, "engine_test.go"), "w", encoding="utf-8").write(test_go)
           PY
-          python3 /tmp/audit_and_patch_go.py
-          rm -f /tmp/audit_and_patch_go.py
+          python3 /tmp/gen_go_core.py
+          rm -f /tmp/gen_go_core.py
 
-          cd go-bridge
-          gofmt -w ios_netfix.go ios_netfix_test.go
-          go mod edit -go="${WANT_GO}"
+          cd vt0n_build/go-core
+          gofmt -w engine.go engine_test.go
           go mod tidy
-          echo "=== RUNNING GO + XRAY NATIVE PRESERVE SIMULATION TEST ==="
-          go test -v -run TestIOSNetFixPreserveNativeSpoof .
-          rm -f ios_netfix_test.go
+          echo "=== RUNNING VT0NCore END-TO-END GO SIMULATION TESTS ==="
+          go test -v ./...
+          rm -f engine_test.go
 
           go get golang.org/x/mobile/bind@latest
           if ! command -v gomobile >/dev/null 2>&1; then
@@ -1144,206 +1857,963 @@ workflows:
             go install golang.org/x/mobile/cmd/gobind@latest
           fi
           gomobile init
-          mkdir -p ../ios/Frameworks
           gomobile bind -target=ios -iosversion=15.0 -trimpath \
-            -ldflags="-s -w -buildid= -checklinkname=0" \
-            -o ../ios/Frameworks/MagicCore.xcframework .
-      - name: Build Release App, Adopt iOS 27 UIScene, Verify & Export IPAs
+            -ldflags="-s -w -buildid=" \
+            -o ../ios/Frameworks/VT0NCore.xcframework .
+
+          echo "=== Generated VT0NCore ObjC header symbols ==="
+          grep -E "Vt0ncore|FOUNDATION_EXPORT" ../ios/Frameworks/VT0NCore.xcframework/ios-arm64/VT0NCore.framework/Headers/*.h | head -n 30 || true
+      - name: Generate Native SwiftUI App, PacketTunnel, AppIcon, Build & Audit IPAs
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
           source /tmp/effective_ids.env
-          cd work/MagicV2Ray-iOS/ios
-          rm -f /tmp/flatten_appresources
+          cd vt0n_build/ios
 
           export IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "Detected iOS SDK version: ${IOS_SDK_VER}"
 
-          cat <<'PY' > /tmp/patch_project.py
-          import os, re, shutil
-
-          wvc_path = "MagicV2Ray/WebViewController.swift"
-          wvc = open(wvc_path, "r", encoding="utf-8").read()
-          wvc = re.sub(r"loadOrCreateVPNManager\s*\{\s*_\s+in\s*\}", "loadOrCreateVPNManager { _, _ in }", wvc)
-          open(wvc_path, "w", encoding="utf-8").write(wvc)
-
-          app_del_path = "MagicV2Ray/AppDelegate.swift"
-          app_del_src = open(app_del_path, "r", encoding="utf-8").read()
-          m_cls = re.search(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^{]*UIApplicationDelegate", app_del_src)
-          app_del_cls = m_cls.group(1) if m_cls else "AppDelegate"
-          has_window_prop = bool(re.search(r"\bvar\s+window\s*:\s*UIWindow\?", app_del_src))
-          has_scene_cfg = "configurationForConnecting" in app_del_src
-
-          app_del_patched = re.sub(
-              r"^([ \t]*)((?:self\.)?window[?!]?\.makeKeyAndVisible\(\))",
-              r"\1// \2 // presented via SceneDelegate for iOS 27 UIScene lifecycle",
-              app_del_src,
-              flags=re.MULTILINE,
-          )
-          open(app_del_path, "w", encoding="utf-8").write(app_del_patched)
-
-          if has_window_prop:
-              reuse_block = (
-                  f"        if let appDelegate = UIApplication.shared.delegate as? {app_del_cls},\n"
-                  "           let oldWindow = appDelegate.window,\n"
-                  "           let existingVC = oldWindow.rootViewController {\n"
-                  "            oldWindow.rootViewController = nil\n"
-                  "            oldWindow.isHidden = true\n"
-                  "            appDelegate.window = nil\n"
-                  "            newWindow.rootViewController = existingVC\n"
-                  "        } else {\n"
-                  "            newWindow.rootViewController = WebViewController()\n"
-                  "        }\n"
-              )
-          else:
-              reuse_block = "        newWindow.rootViewController = WebViewController()\n"
-
-          ext_block = ""
-          if not has_scene_cfg:
-              ext_block = (
-                  f"\nextension {app_del_cls} {{\n"
-                  "    func application(\n"
-                  "        _ application: UIApplication,\n"
-                  "        configurationForConnecting connectingSceneSession: UISceneSession,\n"
-                  "        options: UIScene.ConnectionOptions\n"
-                  "    ) -> UISceneConfiguration {\n"
-                  '        let config = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)\n'
-                  "        config.delegateClass = SceneDelegate.self\n"
-                  "        return config\n"
-                  "    }\n"
-                  "}\n"
-              )
-
-          scene_del_src = (
-              "import UIKit\n\n"
-              "@objc(MagicV2RaySceneDelegate)\n"
-              "class SceneDelegate: UIResponder, UIWindowSceneDelegate {\n"
-              "    var window: UIWindow?\n\n"
-              "    func scene(\n"
-              "        _ scene: UIScene,\n"
-              "        willConnectTo session: UISceneSession,\n"
-              "        options connectionOptions: UIScene.ConnectionOptions\n"
-              "    ) {\n"
-              "        guard let windowScene = scene as? UIWindowScene else { return }\n"
-              "        let newWindow = UIWindow(windowScene: windowScene)\n"
-              + reuse_block
-              + "        self.window = newWindow\n"
-              "        newWindow.makeKeyAndVisible()\n"
-              "    }\n"
-              "}\n"
-              + ext_block
-          )
-          open("MagicV2Ray/SceneDelegate.swift", "w", encoding="utf-8").write(scene_del_src)
-          print(f"Generated MagicV2Ray/SceneDelegate.swift (delegate class: {app_del_cls}, has_window={has_window_prop})")
-
-          proj_path = "project.yml"
-          proj = open(proj_path, "r", encoding="utf-8").read()
-          proj = re.sub(r"from:\s*\S*2\.6\.0\S*", 'exactVersion: "5.16.0"', proj)
-          proj = proj.replace("2.6.0", "5.16.0")
-          proj = re.sub(
-              r"(-[ \t]+framework:[ \t]+Frameworks/MagicCore\.xcframework[ \t]*\n)([ \t]+embed:[ \t]+true[ \t]*\n)",
-              r"\1        embed: false\n",
-              proj,
-          )
-          if "AppDelegate.swift" in proj and "SceneDelegate.swift" not in proj:
-              proj = re.sub(
-                  r"^([ \t]*-[ \t]*(?:path:[ \t]*)?[^\n]*?)AppDelegate\.swift([^\n]*)$",
-                  r"\1AppDelegate.swift\2\n\1SceneDelegate.swift\2",
-                  proj,
-                  flags=re.MULTILINE,
-              )
-
-          if os.path.isdir("Resources"):
-              res_files = []
-              for r, _, files in os.walk("Resources"):
-                  for fn in files:
-                      res_files.append(os.path.relpath(os.path.join(r, fn), "Resources"))
-              print("Detected forbidden top-level iOS folder ios/Resources -> files:", res_files)
-
-              ref_files = []
-              for search_root in (".", "../go-bridge", "../webroot"):
-                  if not os.path.isdir(search_root):
-                      continue
-                  for r, dirs, files in os.walk(search_root):
-                      dirs[:] = [d for d in dirs if d not in ("build", "Frameworks", "MagicV2Ray.xcodeproj", ".git")]
-                      for fn in files:
-                          if fn.endswith((".swift", ".m", ".h", ".go", ".js")):
-                              fp = os.path.join(r, fn)
-                              txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
-                              if '"Resources"' in txt or "'Resources'" in txt or "/Resources" in txt:
-                                  ref_files.append(fp)
-
-              if os.path.exists("AppResources"):
-                  shutil.rmtree("AppResources")
-              shutil.move("Resources", "AppResources")
-              proj = re.sub(r"(?<![A-Za-z0-9_])Resources(?![A-Za-z0-9_])", "AppResources", proj)
-
-              if ref_files:
-                  print("Syncing explicit Resources path references -> AppResources in:", ref_files)
-                  for fp in ref_files:
-                      txt = open(fp, "r", encoding="utf-8").read()
-                      txt = (
-                          txt.replace('"Resources"', '"AppResources"')
-                          .replace("'Resources'", "'AppResources'")
-                          .replace("/Resources", "/AppResources")
-                      )
-                      open(fp, "w", encoding="utf-8").write(txt)
-              else:
-                  print("No code references to 'Resources' subfolder -> will flatten files into app bundle root.")
-                  open("/tmp/flatten_appresources", "w", encoding="utf-8").write("1\n")
-
-          open(proj_path, "w", encoding="utf-8").write(proj)
-          PY
-          python3 /tmp/patch_project.py
-
-          rm -rf MagicV2Ray.xcodeproj build/DerivedData/SourcePackages build/Payload build/*.ipa
-          xcodegen generate
-
-          cat <<'PY' > /tmp/prep_source_plists.py
-          import os, plistlib
+          cat <<'PY' > /tmp/gen_ios_app.py
+          import base64, json, os, plistlib, struct, textwrap, zlib
 
           app_bid = os.environ["EFFECTIVE_BUNDLE_ID"]
           ext_bid = os.environ["EFFECTIVE_EXT_BUNDLE_ID"]
+          app_grp = os.environ["EFFECTIVE_APP_GROUP"]
 
-          def ensure_source_plist(path, bid, exe, pkg_type, display_name, is_app):
-              if not os.path.isfile(path):
-                  return
-              with open(path, "rb") as f:
-                  data = plistlib.load(f)
-              data["CFBundleIdentifier"] = bid
-              data["CFBundleExecutable"] = exe
-              data["CFBundleName"] = data.get("CFBundleName") or exe
-              data["CFBundleDisplayName"] = data.get("CFBundleDisplayName") or display_name
-              data["CFBundlePackageType"] = pkg_type
-              data["CFBundleInfoDictionaryVersion"] = "6.0"
-              data.setdefault("CFBundleDevelopmentRegion", "en")
-              data.setdefault("CFBundleShortVersionString", "8.0")
-              data.setdefault("CFBundleVersion", "8")
-              if is_app:
-                  data["UIApplicationSceneManifest"] = {
-                      "UIApplicationSupportsMultipleScenes": False,
-                      "UISceneConfigurations": {
-                          "UIWindowSceneSessionRoleApplication": [
-                              {
-                                  "UISceneConfigurationName": "Default Configuration",
-                                  "UISceneDelegateClassName": "MagicV2RaySceneDelegate",
-                              }
-                          ]
-                      },
-                  }
-                  if "UILaunchStoryboardName" not in data and "UILaunchScreen" not in data:
-                      data["UILaunchScreen"] = {}
-              with open(path, "wb") as f:
-                  plistlib.dump(data, f, fmt=plistlib.FMT_XML)
+          def make_app_icon(path):
+              w, h = 1024, 1024
+              cx, cy = w / 2.0, h / 2.0
+              rows = []
+              for y in range(h):
+                  row = bytearray([0])
+                  dy = y - cy
+                  for x in range(w):
+                      dx = x - cx
+                      dist = (dx * dx + dy * dy) ** 0.5
+                      r = 10
+                      g = 18 + int(14 * (1.0 - y / h))
+                      b = 38 + int(24 * (1.0 - y / h))
+                      if 290 <= dist <= 340:
+                          r, g, b = 18, 215, 248
+                      elif 260 <= dist < 290 or 340 < dist <= 375:
+                          r, g, b = 12, 110, 155
+                      elif 150 <= dist <= 185 and not (dy < -40 and abs(dx) < 55):
+                          r, g, b = 34, 232, 255
+                      elif abs(dx) <= 22 and -215 <= dy <= -35:
+                          r, g, b = 34, 232, 255
+                      row.extend((r, g, b))
+                  rows.append(bytes(row))
+              raw = b"".join(rows)
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+              ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+              open(path, "wb").write(png)
 
-          ensure_source_plist("MagicV2Ray/Info.plist", app_bid, "MagicV2Ray", "APPL", "Magic V2Ray", True)
-          ensure_source_plist("PacketTunnel/Info.plist", ext_bid, "PacketTunnel", "XPC!", "PacketTunnel", False)
+          icon_dir = "VT0NShield/Assets.xcassets/AppIcon.appiconset"
+          make_app_icon(os.path.join(icon_dir, "AppIcon.png"))
+          open("VT0NShield/Assets.xcassets/Contents.json", "w", encoding="utf-8").write('{"info":{"author":"xcode","version":1}}\n')
+          open(os.path.join(icon_dir, "Contents.json"), "w", encoding="utf-8").write(json.dumps({
+              "images": [{"filename": "AppIcon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
+              "info": {"author": "xcode", "version": 1},
+          }, indent=2))
+
+          seed_b64 = ""
+          secret_raw = (os.environ.get("PRIVATE_VT0N_LINK") or os.environ.get("PRIVATE_VT0N_UUID") or "").strip()
+          if secret_raw:
+              seed_b64 = base64.b64encode(secret_raw.encode("utf-8")).decode("ascii")
+              print("Packaged PRIVATE_VT0N_LINK securely into app bundle (UUID MASKED).")
+          open("VT0NShield/vt0n_seed.txt", "w", encoding="utf-8").write(seed_b64)
+
+          ent_dict = {
+              "com.apple.developer.networking.networkextension": ["packet-tunnel-provider"],
+              "com.apple.developer.networking.vpn.api": ["allow-vpn"],
+              "com.apple.security.application-groups": [app_grp],
+          }
+          with open("VT0NShield/VT0NShield.entitlements", "wb") as f:
+              plistlib.dump(ent_dict, f, fmt=plistlib.FMT_XML)
+          with open("PacketTunnel/PacketTunnel.entitlements", "wb") as f:
+              plistlib.dump(ent_dict, f, fmt=plistlib.FMT_XML)
+
+          app_plist = {
+              "CFBundleIdentifier": app_bid,
+              "CFBundleExecutable": "VT0NShield",
+              "CFBundleName": "VT0NShield",
+              "CFBundleDisplayName": "VT0N Shield",
+              "CFBundlePackageType": "APPL",
+              "CFBundleInfoDictionaryVersion": "6.0",
+              "CFBundleDevelopmentRegion": "vi",
+              "CFBundleShortVersionString": "1.0",
+              "CFBundleVersion": "1",
+              "LSRequiresIPhoneOS": True,
+              "UIApplicationSceneManifest": {
+                  "UIApplicationSupportsMultipleScenes": False,
+              },
+              "UILaunchScreen": {},
+              "UISupportedInterfaceOrientations": [
+                  "UIInterfaceOrientationPortrait",
+                  "UIInterfaceOrientationLandscapeLeft",
+                  "UIInterfaceOrientationLandscapeRight",
+              ],
+          }
+          with open("VT0NShield/Info.plist", "wb") as f:
+              plistlib.dump(app_plist, f, fmt=plistlib.FMT_XML)
+
+          ext_plist = {
+              "CFBundleIdentifier": ext_bid,
+              "CFBundleExecutable": "PacketTunnel",
+              "CFBundleName": "PacketTunnel",
+              "CFBundleDisplayName": "PacketTunnel",
+              "CFBundlePackageType": "XPC!",
+              "CFBundleInfoDictionaryVersion": "6.0",
+              "CFBundleDevelopmentRegion": "vi",
+              "CFBundleShortVersionString": "1.0",
+              "CFBundleVersion": "1",
+              "NSExtension": {
+                  "NSExtensionPointIdentifier": "com.apple.networkextension.packet-tunnel",
+                  "NSExtensionPrincipalClass": "$(PRODUCT_MODULE_NAME).PacketTunnelProvider",
+              },
+          }
+          with open("PacketTunnel/Info.plist", "wb") as f:
+              plistlib.dump(ext_plist, f, fmt=plistlib.FMT_XML)
+
+          shared_swift = textwrap.dedent(f"""
+            import Combine
+            import Foundation
+            import NetworkExtension
+            import VT0NCore
+
+            enum AppConstants {{
+                static let appGroupID = "{app_grp}"
+                static let tunnelBundleID = "{ext_bid}"
+                static let configKey = "vt0n_active_config_json"
+                static let logFileName = "vt0n.log"
+
+                static func sharedContainerURL() -> URL? {{
+                    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
+                }}
+
+                static func logFilePath() -> String {{
+                    if let dir = sharedContainerURL() {{
+                        return dir.appendingPathComponent(logFileName).path
+                    }}
+                    return FileManager.default.temporaryDirectory.appendingPathComponent(logFileName).path
+                }}
+            }}
+
+            struct VT0NProfile: Codable, Equatable {{
+                var uuid: String = ""
+                var address: String = "www.speedtest.net"
+                var port: Int = 443
+                var tls: Bool = true
+                var sni: String = "vt.cloudvdt.site"
+                var wsHost: String = "vt.cloudvdt.site"
+                var wsPath: String = "/"
+                var decoySNI: String = "www.speedtest.net"
+                var antiDPIMode: String = "auto"
+                var lowTTL: Int = 3
+                var mtu: Int = 1280
+                var directDNS: String = "auto"
+                var edgeIPOverride: String = ""
+                var remark: String = "VT 0N-iOS"
+                var socksAddr: String = "127.0.0.1:10808"
+                var insecureSkip: Bool = false
+
+                var maskedUUID: String {{
+                    guard uuid.count >= 8 else {{ return uuid.isEmpty ? "(Chua nhap UUID)" : "••••••••" }}
+                    return String(uuid.prefix(4)) + "••••-••••-" + String(uuid.suffix(4))
+                }}
+
+                func toJSON() -> String {{
+                    let enc = JSONEncoder()
+                    guard let data = try? enc.encode(self), let s = String(data: data, encoding: .utf8) else {{
+                        return "{{}}"
+                    }}
+                    return s
+                }}
+
+                static func fromJSON(_ json: String) -> VT0NProfile? {{
+                    guard let data = json.data(using: .utf8) else {{ return nil }}
+                    return try? JSONDecoder().decode(VT0NProfile.self, from: data)
+                }}
+            }}
+
+            struct ProbeItemDTO: Codable, Identifiable {{
+                var id: String {{ mode }}
+                let mode: String
+                let ok: Bool
+                let ms: Int64
+                let detail: String
+            }}
+
+            struct ProbeReportDTO: Codable {{
+                let dns: String?
+                let edgeIP: String?
+                let winner: String?
+                let results: [ProbeItemDTO]?
+                let error: String?
+            }}
+
+            final class VPNController: ObservableObject {{
+                @Published var profile: VT0NProfile = VT0NProfile()
+                @Published var status: NEVPNStatus = .disconnected
+                @Published var statusMessage: String = "San sang ket noi Viettel 0N"
+                @Published var probeReport: ProbeReportDTO? = nil
+                @Published var isProbing: Bool = false
+                @Published var ipResultText: String = ""
+                @Published var logText: String = ""
+
+                private var manager: NETunnelProviderManager?
+                private var obs: NSObjectProtocol?
+
+                init() {{
+                    loadProfile()
+                    obs = NotificationCenter.default.addObserver(
+                        forName: .NEVPNStatusDidChange,
+                        object: nil,
+                        queue: .main
+                    ) {{ [weak self] _ in
+                        self?.syncStatus()
+                    }}
+                    loadManager()
+                    refreshLogs()
+                }}
+
+                deinit {{
+                    if let o = obs {{ NotificationCenter.default.removeObserver(o) }}
+                }}
+
+                func loadProfile() {{
+                    let grpDefaults = UserDefaults(suiteName: AppConstants.appGroupID)
+                    if let saved = grpDefaults?.string(forKey: AppConstants.configKey) ?? UserDefaults.standard.string(forKey: AppConstants.configKey),
+                       let p = VT0NProfile.fromJSON(saved) {{
+                        self.profile = p
+                        return
+                    }}
+                    if let seedURL = Bundle.main.url(forResource: "vt0n_seed", withExtension: "txt"),
+                       let b64 = try? String(contentsOf: seedURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                       !b64.isEmpty,
+                       let data = Data(base64Encoded: b64),
+                       let rawURI = String(data: data, encoding: .utf8) {{
+                        _ = importVLESS(rawURI)
+                    }}
+                }}
+
+                func saveProfile() {{
+                    let json = profile.toJSON()
+                    UserDefaults.standard.set(json, forKey: AppConstants.configKey)
+                    if let grp = UserDefaults(suiteName: AppConstants.appGroupID) {{
+                        grp.set(json, forKey: AppConstants.configKey)
+                        grp.synchronize()
+                    }}
+                }}
+
+                func importVLESS(_ rawURI: String) -> String? {{
+                    let resJSON = Vt0ncoreParseLink(rawURI)
+                    guard let data = resJSON.data(using: .utf8) else {{ return "Loi phan tich link" }}
+                    if let errDict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let errMsg = errDict["error"] as? String {{
+                        return errMsg
+                    }}
+                    if var parsed = VT0NProfile.fromJSON(resJSON) {{
+                        parsed.antiDPIMode = profile.antiDPIMode
+                        parsed.lowTTL = profile.lowTTL
+                        parsed.mtu = profile.mtu
+                        parsed.edgeIPOverride = profile.edgeIPOverride
+                        self.profile = parsed
+                        saveProfile()
+                        statusMessage = "Da nhap cau hinh: \\(parsed.remark)"
+                        return nil
+                    }}
+                    return "Khong doc duoc link VLESS"
+                }}
+
+                func loadManager(completion: ((NETunnelProviderManager?) -> Void)? = nil) {{
+                    NETunnelProviderManager.loadAllFromPreferences {{ [weak self] managers, err in
+                        DispatchQueue.main.async {{
+                            if let err = err {{
+                                self?.statusMessage = "Loi doc VPN: \\(err.localizedDescription)"
+                                completion?(nil)
+                                return
+                            }}
+                            let existing = managers?.first(where: {{
+                                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == AppConstants.tunnelBundleID
+                            }}) ?? managers?.first
+                            self?.manager = existing
+                            self?.syncStatus()
+                            completion?(existing)
+                        }}
+                    }}
+                }}
+
+                func syncStatus() {{
+                    guard let m = manager else {{
+                        status = .disconnected
+                        return
+                    }}
+                    status = m.connection.status
+                    switch status {{
+                    case .connected: statusMessage = "Da ket noi VPN (\\(profile.antiDPIMode))"
+                    case .connecting: statusMessage = "Dang ket noi Viettel 0N..."
+                    case .disconnecting: statusMessage = "Dang ngat ket noi..."
+                    case .reasserting: statusMessage = "Dang ket noi lai..."
+                    default: statusMessage = "Da ngat ket noi"
+                    }}
+                }}
+
+                func toggleVPN() {{
+                    if status == .connected || status == .connecting || status == .reasserting {{
+                        manager?.connection.stopVPNTunnel()
+                        return
+                    }}
+                    if profile.uuid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {{
+                        statusMessage = "Chua co UUID! Hay dan link VLESS o tab Cau hinh."
+                        return
+                    }}
+                    saveProfile()
+                    clearLogs()
+                    let cfgJSON = profile.toJSON()
+
+                    let startWithManager: (NETunnelProviderManager) -> Void = {{ [weak self] m in
+                        guard let self = self else {{ return }}
+                        let proto = NETunnelProviderProtocol()
+                        proto.providerBundleIdentifier = AppConstants.tunnelBundleID
+                        proto.serverAddress = self.profile.address
+                        proto.providerConfiguration = ["configJSON": cfgJSON]
+                        m.protocolConfiguration = proto
+                        m.localizedDescription = "VT0N Shield"
+                        m.isEnabled = true
+                        m.saveToPreferences {{ saveErr in
+                            if let saveErr = saveErr {{
+                                DispatchQueue.main.async {{
+                                    self.statusMessage = "Loi luu VPN: \\(saveErr.localizedDescription)"
+                                }}
+                                return
+                            }}
+                            m.loadFromPreferences {{ loadErr in
+                                if let loadErr = loadErr {{
+                                    DispatchQueue.main.async {{
+                                        self.statusMessage = "Loi nap VPN: \\(loadErr.localizedDescription)"
+                                    }}
+                                    return
+                                }}
+                                do {{
+                                    try m.connection.startVPNTunnel(options: ["configJSON": cfgJSON as NSObject])
+                                    DispatchQueue.main.async {{
+                                        self.manager = m
+                                        self.syncStatus()
+                                    }}
+                                }} catch {{
+                                    DispatchQueue.main.async {{
+                                        self.statusMessage = "Loi bat VPN: \\(error.localizedDescription)"
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }}
+
+                    if let existing = manager {{
+                        startWithManager(existing)
+                    }} else {{
+                        loadManager {{ loaded in
+                            startWithManager(loaded ?? NETunnelProviderManager())
+                        }}
+                    }}
+                }}
+
+                func runBenchmark() {{
+                    guard !isProbing else {{ return }}
+                    saveProfile()
+                    isProbing = true
+                    statusMessage = "Dang kiem thu 7 che do Anti-DPI tren mang hien tai..."
+                    let json = profile.toJSON()
+                    DispatchQueue.global(qos: .userInitiated).async {{
+                        let out = Vt0ncoreProbeModes(json)
+                        let rep = out.data(using: .utf8).flatMap {{ try? JSONDecoder().decode(ProbeReportDTO.self, from: $0) }}
+                        DispatchQueue.main.async {{ [weak self] in
+                            guard let self = self else {{ return }}
+                            self.isProbing = false
+                            self.probeReport = rep
+                            if let w = rep?.winner, !w.isEmpty {{
+                                self.profile.antiDPIMode = w
+                                self.saveProfile()
+                                self.statusMessage = "Tim thay che do thong: \\(w) (Edge \\(rep?.edgeIP ?? ""))"
+                            }} else if let e = rep?.error, !e.isEmpty {{
+                                self.statusMessage = "Loi kiem thu: \\(e)"
+                            }} else {{
+                                self.statusMessage = "Ca 7 che do deu chua nhan 101 tren mang nay (xem chi tiet ben duoi)."
+                            }}
+                        }}
+                    }}
+                }}
+
+                func checkExitIP() {{
+                    ipResultText = "Dang kiem tra IP qua tunnel..."
+                    DispatchQueue.global(qos: .userInitiated).async {{
+                        let url = URL(string: "https://api.ipify.org")!
+                        let start = Date()
+                        var req = URLRequest(url: url, timeoutInterval: 8)
+                        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                        let task = URLSession.shared.dataTask(with: req) {{ data, _, err in
+                            let ms = Int(Date().timeIntervalSince(start) * 1000)
+                            DispatchQueue.main.async {{ [weak self] in
+                                if let err = err {{
+                                    self?.ipResultText = "Khong co mang: \\(err.localizedDescription)"
+                                }} else if let data = data, let ip = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty {{
+                                    self?.ipResultText = "IP dau ra: \\(ip) (\\(ms) ms)"
+                                }} else {{
+                                    self?.ipResultText = "Phan hoi rong"
+                                }}
+                            }}
+                        }}
+                        task.resume()
+                    }}
+                }}
+
+                func refreshLogs() {{
+                    let path = AppConstants.logFilePath()
+                    if let content = try? String(contentsOfFile: path, encoding: .utf8), !content.isEmpty {{
+                        let lines = content.split(separator: "\\n", omittingEmptySubsequences: false)
+                        self.logText = lines.suffix(120).joined(separator: "\\n")
+                    }} else {{
+                        self.logText = "(Chua co nhat ky — hay bam Ket noi de xem log tu PacketTunnel)"
+                    }}
+                }}
+
+                func clearLogs() {{
+                    try? "".write(toFile: AppConstants.logFilePath(), atomically: true, encoding: .utf8)
+                    logText = ""
+                }}
+            }}
+          """).lstrip()
+          open("VT0NShield/VPNController.swift", "w", encoding="utf-8").write(shared_swift)
+
+          app_swift = textwrap.dedent(r"""
+            import Combine
+            import NetworkExtension
+            import SwiftUI
+            import UIKit
+
+            @main
+            struct VT0NShieldApp: App {
+                @StateObject private var vpn = VPNController()
+
+                var body: some Scene {
+                    WindowGroup {
+                        ContentView()
+                            .environmentObject(vpn)
+                            .preferredColorScheme(.dark)
+                    }
+                }
+            }
+
+            struct ContentView: View {
+                @EnvironmentObject var vpn: VPNController
+                @State private var selectedTab = 0
+
+                var body: some View {
+                    TabView(selection: $selectedTab) {
+                        HomeTabView()
+                            .tabItem { Label("Ket noi", systemImage: "bolt.shield.fill") }
+                            .tag(0)
+                        ConfigTabView()
+                            .tabItem { Label("Cau hinh", systemImage: "slider.horizontal.3") }
+                            .tag(1)
+                        LogsTabView()
+                            .tabItem { Label("Nhat ky", systemImage: "terminal.fill") }
+                            .tag(2)
+                    }
+                    .accentColor(Color(red: 0.12, green: 0.85, blue: 0.98))
+                }
+            }
+
+            struct HomeTabView: View {
+                @EnvironmentObject var vpn: VPNController
+
+                private var isConnected: Bool { vpn.status == .connected }
+                private var isBusy: Bool { vpn.status == .connecting || vpn.status == .disconnecting || vpn.status == .reasserting }
+
+                private var ringColor: Color {
+                    if isConnected { return Color(red: 0.12, green: 0.90, blue: 0.72) }
+                    if isBusy { return Color.orange }
+                    return Color(red: 0.12, green: 0.82, blue: 0.98)
+                }
+
+                var body: some View {
+                    NavigationView {
+                        ScrollView {
+                            VStack(spacing: 18) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("VT0N Shield v1.0")
+                                            .font(.title2.bold())
+                                        Text("Chuyen dung Viettel 0N • Darwin Anti-DPI")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(vpn.profile.antiDPIMode.uppercased())
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(ringColor.opacity(0.18))
+                                        .foregroundColor(ringColor)
+                                        .cornerRadius(8)
+                                }
+                                .padding(.horizontal)
+
+                                Button(action: { vpn.toggleVPN() }) {
+                                    ZStack {
+                                        Circle()
+                                            .stroke(ringColor.opacity(0.25), lineWidth: 16)
+                                            .frame(width: 196, height: 196)
+                                        Circle()
+                                            .stroke(ringColor, lineWidth: 5)
+                                            .frame(width: 170, height: 170)
+                                        VStack(spacing: 8) {
+                                            Image(systemName: "power")
+                                                .font(.system(size: 46, weight: .semibold))
+                                            Text(isConnected ? "DA KET NOI" : (isBusy ? "DANG XU LY" : "KET NOI"))
+                                                .font(.subheadline.bold())
+                                        }
+                                        .foregroundColor(ringColor)
+                                    }
+                                }
+                                .padding(.vertical, 8)
+
+                                Text(vpn.statusMessage)
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal)
+
+                                HStack(spacing: 12) {
+                                    Button(action: { vpn.runBenchmark() }) {
+                                        HStack {
+                                            if vpn.isProbing { ProgressView().scaleEffect(0.8) }
+                                            Image(systemName: "waveform.path.ecg")
+                                            Text("Test 7 che do 0N")
+                                                .font(.subheadline.bold())
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
+                                        .background(Color.cyan.opacity(0.2))
+                                        .foregroundColor(.cyan)
+                                        .cornerRadius(12)
+                                    }
+                                    .disabled(vpn.isProbing)
+
+                                    Button(action: { vpn.checkExitIP() }) {
+                                        HStack {
+                                            Image(systemName: "globe")
+                                            Text("Kiem tra IP")
+                                                .font(.subheadline.bold())
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
+                                        .background(Color.green.opacity(0.2))
+                                        .foregroundColor(.green)
+                                        .cornerRadius(12)
+                                    }
+                                }
+                                .padding(.horizontal)
+
+                                if !vpn.ipResultText.isEmpty {
+                                    Text(vpn.ipResultText)
+                                        .font(.footnote.monospaced())
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Color.white.opacity(0.06))
+                                        .cornerRadius(10)
+                                        .padding(.horizontal)
+                                }
+
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("HO SO DANG CHON: \(vpn.profile.remark)")
+                                        .font(.caption.bold())
+                                        .foregroundColor(.cyan)
+                                    Text("Host: \(vpn.profile.address):\(vpn.profile.port) • TLS: \(vpn.profile.tls ? "ON" : "OFF")")
+                                        .font(.footnote.monospaced())
+                                    Text("SNI / WS Host: \(vpn.profile.sni) • Path: \(vpn.profile.wsPath)")
+                                        .font(.footnote.monospaced())
+                                    Text("UUID: \(vpn.profile.maskedUUID) • TTL: \(vpn.profile.lowTTL) • MTU: \(vpn.profile.mtu)")
+                                        .font(.footnote.monospaced())
+                                        .foregroundColor(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding()
+                                .background(Color.white.opacity(0.06))
+                                .cornerRadius(14)
+                                .padding(.horizontal)
+
+                                if let rep = vpn.probeReport, let items = rep.results {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text("KET QUA KIEM THU 7 CHE DO (DNS: \(rep.dns ?? "-"), IP: \(rep.edgeIP ?? "-"))")
+                                            .font(.caption.bold())
+                                            .foregroundColor(.cyan)
+                                        ForEach(items) { item in
+                                            HStack {
+                                                Text(item.ok ? "✅" : "❌")
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(item.mode).font(.caption.bold().monospaced())
+                                                    Text(item.detail).font(.caption2.monospaced()).foregroundColor(.secondary).lineLimit(1)
+                                                }
+                                                Spacer()
+                                                Text("\(item.ms) ms").font(.caption.monospaced())
+                                            }
+                                            .padding(.vertical, 4)
+                                            .contentShape(Rectangle())
+                                            .onTapGesture {
+                                                vpn.profile.antiDPIMode = item.mode
+                                                vpn.saveProfile()
+                                                vpn.statusMessage = "Da chon che do: \(item.mode)"
+                                            }
+                                            Divider()
+                                        }
+                                    }
+                                    .padding()
+                                    .background(Color.white.opacity(0.06))
+                                    .cornerRadius(14)
+                                    .padding(.horizontal)
+                                }
+                            }
+                            .padding(.top, 12)
+                        }
+                        .background(Color(red: 0.04, green: 0.07, blue: 0.14).ignoresSafeArea())
+                        .navigationBarHidden(true)
+                    }
+                }
+            }
+
+            struct ConfigTabView: View {
+                @EnvironmentObject var vpn: VPNController
+                @State private var pasteAlert: String = ""
+                @State private var showAlert: Bool = false
+
+                private let dpiModes = [
+                    "auto",
+                    "tlsrec-split",
+                    "disorder-ttl",
+                    "tlsrec-disorder",
+                    "oob-split",
+                    "disoob",
+                    "decoy-sendfile",
+                    "direct-clean"
+                ]
+
+                var body: some View {
+                    NavigationView {
+                        Form {
+                            Section(header: Text("Nhap nhanh link VLESS (Ho tro Shadowrocket Base64)")) {
+                                Button(action: {
+                                    if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                                        if let err = vpn.importVLESS(clip) {
+                                            pasteAlert = err
+                                        } else {
+                                            pasteAlert = "Da nhap va chuan hoa cau hinh VLESS thanh cong!"
+                                        }
+                                    } else {
+                                        pasteAlert = "Bo nho tam dang trong."
+                                    }
+                                    showAlert = true
+                                }) {
+                                    Label("Dan link VLESS tu Bo nho tam", systemImage: "doc.on.clipboard")
+                                }
+                                Text("UUID hien tai: \(vpn.profile.maskedUUID)")
+                                    .font(.caption.monospaced())
+                                    .foregroundColor(.secondary)
+                            }
+
+                            Section(header: Text("May chu & Bug Host Viettel 0N")) {
+                                TextField("Bug Host (vd: www.speedtest.net)", text: $vpn.profile.address)
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                                TextField("IP Canh thu cong (bo trong = tu do)", text: $vpn.profile.edgeIPOverride)
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                                HStack {
+                                    Text("Cong (Port)")
+                                    Spacer()
+                                    TextField("443", value: $vpn.profile.port, formatter: NumberFormatter())
+                                        .keyboardType(.numberPad)
+                                        .multilineTextAlignment(.trailing)
+                                        .frame(width: 80)
+                                }
+                                Toggle("Bat TLS", isOn: $vpn.profile.tls)
+                                TextField("SNI", text: $vpn.profile.sni)
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                                TextField("WebSocket Host", text: $vpn.profile.wsHost)
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                                TextField("WebSocket Path", text: $vpn.profile.wsPath)
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                            }
+
+                            Section(header: Text("Vuot DPI Darwin / iOS")) {
+                                Picker("Che do Anti-DPI", selection: $vpn.profile.antiDPIMode) {
+                                    ForEach(dpiModes, id: \.self) { m in
+                                        Text(m).tag(m)
+                                    }
+                                }
+                                TextField("Decoy SNI (cho decoy-sendfile)", text: $vpn.profile.decoySNI)
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                                Stepper("Low-TTL: \(vpn.profile.lowTTL)", value: $vpn.profile.lowTTL, in: 1...12)
+                                Picker("MTU", selection: $vpn.profile.mtu) {
+                                    Text("1280 (Toi uu 4G Viettel)").tag(1280)
+                                    Text("1350").tag(1350)
+                                    Text("1400").tag(1400)
+                                }
+                            }
+
+                            Section {
+                                Button(action: {
+                                    vpn.saveProfile()
+                                    pasteAlert = "Da luu cau hinh!"
+                                    showAlert = true
+                                }) {
+                                    Text("Luu cau hinh")
+                                        .frame(maxWidth: .infinity, alignment: .center)
+                                        .bold()
+                                }
+                            }
+                        }
+                        .navigationTitle("Cau hinh VT0N")
+                        .alert(isPresented: $showAlert) {
+                            Alert(title: Text("VT0N Shield"), message: Text(pasteAlert), dismissButton: .default(Text("OK")))
+                        }
+                    }
+                }
+            }
+
+            struct LogsTabView: View {
+                @EnvironmentObject var vpn: VPNController
+                private let timer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
+
+                var body: some View {
+                    NavigationView {
+                        VStack(spacing: 0) {
+                            HStack {
+                                Button("Lam moi") { vpn.refreshLogs() }
+                                Spacer()
+                                Button("Sao chep") { UIPasteboard.general.string = vpn.logText }
+                                Spacer()
+                                Button("Xoa log") { vpn.clearLogs() }
+                                    .foregroundColor(.red)
+                            }
+                            .padding()
+                            .background(Color.white.opacity(0.05))
+
+                            ScrollView {
+                                Text(vpn.logText)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding()
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .navigationTitle("Nhat ky loi")
+                        .onAppear { vpn.refreshLogs() }
+                        .onReceive(timer) { _ in vpn.refreshLogs() }
+                    }
+                }
+            }
+          """).lstrip()
+          open("VT0NShield/VT0NShieldApp.swift", "w", encoding="utf-8").write(app_swift)
+
+          tunnel_swift = textwrap.dedent(f"""
+            import Foundation
+            import NetworkExtension
+            import Tun2SocksKit
+            import VT0NCore
+
+            class PacketTunnelProvider: NEPacketTunnelProvider {{
+                private let appGroupID = "{app_grp}"
+                private let configKey = "vt0n_active_config_json"
+
+                private func sharedLogPath() -> String {{
+                    if let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {{
+                        return dir.appendingPathComponent("vt0n.log").path
+                    }}
+                    return FileManager.default.temporaryDirectory.appendingPathComponent("vt0n.log").path
+                }}
+
+                private func resolveConfigJSON(options: [String: NSObject]?) -> String? {{
+                    if let opt = options?["configJSON"] as? String, !opt.isEmpty {{
+                        return opt
+                    }}
+                    if let proto = protocolConfiguration as? NETunnelProviderProtocol,
+                       let cfg = proto.providerConfiguration?["configJSON"] as? String, !cfg.isEmpty {{
+                        return cfg
+                    }}
+                    if let grp = UserDefaults(suiteName: appGroupID),
+                       let cfg = grp.string(forKey: configKey), !cfg.isEmpty {{
+                        return cfg
+                    }}
+                    return nil
+                }}
+
+                override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {{
+                    guard let configJSON = resolveConfigJSON(options: options) else {{
+                        let err = NSError(domain: "VT0NShield", code: 1, userInfo: [NSLocalizedDescriptionKey: "Khong tim thay cau hinh VLESS"])
+                        completionHandler(err)
+                        return
+                    }}
+
+                    var mtu = 1280
+                    if let d = configJSON.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                       let m = obj["mtu"] as? Int, m >= 576 && m <= 9000 {{
+                        mtu = m
+                    }}
+
+                    let logPath = sharedLogPath()
+                    let errStr = Vt0ncoreStartCore(configJSON, logPath)
+                    if !errStr.isEmpty {{
+                        let err = NSError(domain: "VT0NShield", code: 2, userInfo: [NSLocalizedDescriptionKey: errStr])
+                        completionHandler(err)
+                        return
+                    }}
+
+                    let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "172.19.0.2")
+                    settings.mtu = NSNumber(value: mtu)
+
+                    let ipv4 = NEIPv4Settings(addresses: ["172.19.0.1"], subnetMasks: ["255.255.255.252"])
+                    ipv4.includedRoutes = [NEIPv4Route.default()]
+                    ipv4.excludedRoutes = [
+                        NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
+                        NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
+                        NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+                        NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+                        NEIPv4Route(destinationAddress: "203.113.131.1", subnetMask: "255.255.255.255"),
+                        NEIPv4Route(destinationAddress: "203.113.131.2", subnetMask: "255.255.255.255"),
+                        NEIPv4Route(destinationAddress: "123.23.23.23", subnetMask: "255.255.255.255"),
+                    ]
+                    settings.ipv4Settings = ipv4
+
+                    let dns = NEDNSSettings(servers: ["1.1.1.1", "8.8.8.8"])
+                    dns.matchDomains = [""]
+                    settings.dnsSettings = dns
+
+                    setTunnelNetworkSettings(settings) {{ [weak self] setErr in
+                        if let setErr = setErr {{
+                            Vt0ncoreStopCore()
+                            completionHandler(setErr)
+                            return
+                        }}
+
+                        let tunYaml = \"\"\"
+                        tunnel:
+                          mtu: \\(mtu)
+                        socks5:
+                          port: 10808
+                          address: 127.0.0.1
+                          udp: 'udp'
+                        misc:
+                          task-stack-size: 20480
+                          connect-timeout: 5000
+                          read-write-timeout: 60000
+                          log-file: stderr
+                          log-level: warn
+                        \"\"\"
+
+                        Socks5Tunnel.run(withConfig: .string(content: tunYaml)) {{ _ in
+                            _ = self
+                        }}
+                        completionHandler(nil)
+                    }}
+                }}
+
+                override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {{
+                    Socks5Tunnel.quit()
+                    Vt0ncoreStopCore()
+                    completionHandler()
+                }}
+            }}
+          """).lstrip()
+          open("PacketTunnel/PacketTunnelProvider.swift", "w", encoding="utf-8").write(tunnel_swift)
+
+          proj_yml = textwrap.dedent(f"""
+            name: VT0NShield
+            options:
+              bundleIdPrefix: com.custom
+              deploymentTarget:
+                iOS: "15.0"
+            packages:
+              Tun2SocksKit:
+                url: https://github.com/EbrahimTahernejad/Tun2SocksKit.git
+                exactVersion: "5.16.0"
+            targets:
+              VT0NShield:
+                type: application
+                platform: iOS
+                deploymentTarget: "15.0"
+                sources:
+                  - path: VT0NShield
+                    excludes:
+                      - Info.plist
+                      - VT0NShield.entitlements
+                settings:
+                  base:
+                    PRODUCT_BUNDLE_IDENTIFIER: {app_bid}
+                    INFOPLIST_FILE: VT0NShield/Info.plist
+                    CODE_SIGN_ENTITLEMENTS: VT0NShield/VT0NShield.entitlements
+                    SWIFT_VERSION: "5.0"
+                    TARGETED_DEVICE_FAMILY: "1,2"
+                    MARKETING_VERSION: "1.0"
+                    CURRENT_PROJECT_VERSION: "1"
+                    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+                    OTHER_LDFLAGS: "-lresolv"
+                dependencies:
+                  - framework: Frameworks/VT0NCore.xcframework
+                    embed: false
+                  - target: PacketTunnel
+                    embed: true
+              PacketTunnel:
+                type: app-extension
+                platform: iOS
+                deploymentTarget: "15.0"
+                sources:
+                  - path: PacketTunnel
+                    excludes:
+                      - Info.plist
+                      - PacketTunnel.entitlements
+                settings:
+                  base:
+                    PRODUCT_BUNDLE_IDENTIFIER: {ext_bid}
+                    INFOPLIST_FILE: PacketTunnel/Info.plist
+                    CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
+                    SWIFT_VERSION: "5.0"
+                    TARGETED_DEVICE_FAMILY: "1,2"
+                    MARKETING_VERSION: "1.0"
+                    CURRENT_PROJECT_VERSION: "1"
+                    APPLICATION_EXTENSION_API_ONLY: "YES"
+                    OTHER_LDFLAGS: "-lresolv"
+                dependencies:
+                  - framework: Frameworks/VT0NCore.xcframework
+                    embed: false
+                  - package: Tun2SocksKit
+            schemes:
+              VT0NShield:
+                build:
+                  targets:
+                    VT0NShield: all
+                    PacketTunnel: all
+          """).lstrip()
+          open("project.yml", "w", encoding="utf-8").write(proj_yml)
+          print("Generated complete native VT0NShield iOS project!")
           PY
-          python3 /tmp/prep_source_plists.py
+          python3 /tmp/gen_ios_app.py
+          rm -f /tmp/gen_ios_app.py
+
+          rm -rf VT0NShield.xcodeproj build
+          xcodegen generate
 
           xcodebuild \
-            -project MagicV2Ray.xcodeproj \
-            -scheme MagicV2Ray \
+            -project VT0NShield.xcodeproj \
+            -scheme VT0NShield \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
@@ -1354,49 +2824,19 @@ workflows:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             build
 
-          SRC_APP="build/DerivedData/Build/Products/Release-iphoneos/MagicV2Ray.app"
+          SRC_APP="build/DerivedData/Build/Products/Release-iphoneos/VT0NShield.app"
           test -d "$SRC_APP"
 
           rm -rf build/Payload build/*.ipa
           mkdir -p build/Payload
-          cp -R "$SRC_APP" build/Payload/MagicV2Ray.app
-          APP="build/Payload/MagicV2Ray.app"
+          cp -R "$SRC_APP" build/Payload/VT0NShield.app
+          APP="build/Payload/VT0NShield.app"
           EXT="$APP/PlugIns/PacketTunnel.appex"
 
-          test -f "$APP/MagicV2Ray"
-          test -d "$APP/webroot"
+          test -f "$APP/VT0NShield"
           test -f "$EXT/PacketTunnel"
 
-          python3 -c 'import os,sys; grp=os.environ["EFFECTIVE_APP_GROUP"].encode(); app_b=open(sys.argv[1],"rb").read(); ext_b=open(sys.argv[2],"rb").read(); assert b"MagicV2RaySceneDelegate" in app_b, "Missing MagicV2RaySceneDelegate"; assert grp in app_b, "Missing App Group in MagicV2Ray"; assert grp in ext_b, "Missing App Group in PacketTunnel"; assert b"group.com.custom.magicv2ray" not in ext_b, "Old App Group still in PacketTunnel"; assert b"203.113.131.1" in ext_b and b"[ios-netfix]" in ext_b, "Missing iOS DNS/Native-Preserve patch in PacketTunnel"; assert b"vt0n-frag" not in ext_b, "Old vt0n-frag override still present"; print("BINARY CHECK PASS: UIScene + Native Auto-Spoof Preserved + DNS Fix + App Group", grp.decode())' "$APP/MagicV2Ray" "$EXT/PacketTunnel"
-
-          cat <<'PY' > /tmp/fix_bundle_layout.py
-          import os, shutil
-
-          app = "build/Payload/MagicV2Ray.app"
-          reserved = {"Info.plist", "PkgInfo", "MagicV2Ray", "webroot", "PlugIns", "Frameworks", "Assets.car"}
-
-          def flatten_dir(src_dir):
-              if not os.path.isdir(src_dir):
-                  return
-              for item in os.listdir(src_dir):
-                  if item in (".gitkeep", ".DS_Store"):
-                      continue
-                  src = os.path.join(src_dir, item)
-                  dst = os.path.join(app, item)
-                  if item in reserved or os.path.exists(dst):
-                      continue
-                  shutil.move(src, dst)
-                  print(f"Moved resource to bundle root: {item}")
-              shutil.rmtree(src_dir)
-
-          if os.path.exists("/tmp/flatten_appresources") and os.path.isdir(os.path.join(app, "AppResources")):
-              flatten_dir(os.path.join(app, "AppResources"))
-
-          for bad in (os.path.join(app, "Resources"), os.path.join(app, "PlugIns/PacketTunnel.appex/Resources")):
-              if os.path.isdir(bad):
-                  flatten_dir(bad)
-          PY
-          python3 /tmp/fix_bundle_layout.py
+          python3 -c 'import os,sys; grp=os.environ["EFFECTIVE_APP_GROUP"].encode(); app_b=open(sys.argv[1],"rb").read(); ext_b=open(sys.argv[2],"rb").read(); assert grp in app_b, "Missing App Group in VT0NShield"; assert grp in ext_b, "Missing App Group in PacketTunnel"; assert b"203.113.131.1" in ext_b and b"decoy-sendfile" in ext_b, "Missing VT0NCore engine in PacketTunnel"; print("BINARY CHECK PASS: VT0NCore 7-Mode Anti-DPI + App Group", grp.decode())' "$APP/VT0NShield" "$EXT/PacketTunnel"
 
           for FW_DIR in "$APP/Frameworks" "$EXT/Frameworks"; do
             if [ -d "$FW_DIR" ]; then
@@ -1405,10 +2845,8 @@ workflows:
                 FW_NAME=$(basename "$FW" .framework)
                 if [ -f "$FW/$FW_NAME" ]; then
                   FILE_TYPE=$(file -b "$FW/$FW_NAME")
-                  echo "Embedded framework $FW_NAME -> $FILE_TYPE"
                   if ! printf '%s\n' "$FILE_TYPE" | grep -i "dynamically linked shared library" >/dev/null; then
-                    if ! otool -L "$APP/MagicV2Ray" "$EXT/PacketTunnel" | grep "${FW_NAME}.framework" >/dev/null; then
-                      echo "Removing static framework copy: $FW"
+                    if ! otool -L "$APP/VT0NShield" "$EXT/PacketTunnel" | grep "${FW_NAME}.framework" >/dev/null; then
                       rm -rf "$FW"
                     fi
                   fi
@@ -1421,52 +2859,26 @@ workflows:
           find "$APP" \( -name "_CodeSignature" -o -name "embedded.mobileprovision" -o -name ".DS_Store" \) -prune -exec rm -rf {} +
           printf 'APPL????' > "$APP/PkgInfo"
 
-          cat <<'PY' > /tmp/rewrite_plists.py
+          cat <<'PY' > /tmp/rewrite_vt0n_plists.py
           import os, plistlib
 
           app_bid = os.environ["EFFECTIVE_BUNDLE_ID"]
           ext_bid = os.environ["EFFECTIVE_EXT_BUNDLE_ID"]
           sdk_ver = os.environ.get("IOS_SDK_VER", "18.0").strip()
 
-          def resolve_vars(obj, mapping):
-              if isinstance(obj, str):
-                  for k, v in mapping.items():
-                      obj = obj.replace(f"$({k})", v).replace(f"${{{k}}}", v)
-                  return obj
-              if isinstance(obj, list):
-                  return [resolve_vars(x, mapping) for x in obj]
-              if isinstance(obj, dict):
-                  return {k: resolve_vars(v, mapping) for k, v in obj.items()}
-              return obj
-
-          def rewrite_clean_plist(bundle_dir, bid, exe, pkg_type, display_name, is_app):
-              data = {}
-              for entry in os.listdir(bundle_dir):
-                  if entry.lower() == "info.plist":
-                      full = os.path.join(bundle_dir, entry)
-                      if os.path.isfile(full):
-                          with open(full, "rb") as f:
-                              data = plistlib.load(f)
-                      os.unlink(full)
-              mapping = {
-                  "PRODUCT_BUNDLE_IDENTIFIER": bid,
-                  "EXECUTABLE_NAME": exe,
-                  "PRODUCT_NAME": exe,
-                  "PRODUCT_MODULE_NAME": exe,
-                  "DEVELOPMENT_LANGUAGE": "en",
-                  "MARKETING_VERSION": "8.0",
-                  "CURRENT_PROJECT_VERSION": "8",
-              }
-              data = resolve_vars(data, mapping)
+          def rewrite_plist(bundle_dir, bid, exe, pkg_type, display_name, is_app):
+              p = os.path.join(bundle_dir, "Info.plist")
+              with open(p, "rb") as f:
+                  data = plistlib.load(f)
               data["CFBundleIdentifier"] = bid
               data["CFBundleExecutable"] = exe
-              data["CFBundleName"] = data.get("CFBundleName") or exe
-              data["CFBundleDisplayName"] = data.get("CFBundleDisplayName") or display_name
+              data["CFBundleName"] = exe
+              data["CFBundleDisplayName"] = display_name
               data["CFBundlePackageType"] = pkg_type
               data["CFBundleInfoDictionaryVersion"] = "6.0"
-              data["CFBundleDevelopmentRegion"] = data.get("CFBundleDevelopmentRegion") or "en"
-              data["CFBundleShortVersionString"] = "8.0"
-              data["CFBundleVersion"] = "8"
+              data["CFBundleDevelopmentRegion"] = "vi"
+              data["CFBundleShortVersionString"] = "1.0"
+              data["CFBundleVersion"] = "1"
               data["MinimumOSVersion"] = "15.0"
               data["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
               data["UIDeviceFamily"] = [1, 2]
@@ -1475,245 +2887,127 @@ workflows:
               data["DTSDKName"] = f"iphoneos{sdk_ver}"
               if is_app:
                   data["LSRequiresIPhoneOS"] = True
-                  data["UIApplicationSceneManifest"] = {
-                      "UIApplicationSupportsMultipleScenes": False,
-                      "UISceneConfigurations": {
-                          "UIWindowSceneSessionRoleApplication": [
-                              {
-                                  "UISceneConfigurationName": "Default Configuration",
-                                  "UISceneDelegateClassName": "MagicV2RaySceneDelegate",
-                              }
-                          ]
-                      },
-                  }
-                  if "UILaunchStoryboardName" not in data and "UILaunchScreen" not in data:
-                      data["UILaunchScreen"] = {}
+                  data["UIApplicationSceneManifest"] = {"UIApplicationSupportsMultipleScenes": False}
+                  data.setdefault("UILaunchScreen", {})
               data.pop("UISupportedDevices", None)
-              out_path = os.path.join(bundle_dir, "Info.plist")
-              with open(out_path, "wb") as f:
+              with open(p, "wb") as f:
                   plistlib.dump(data, f, fmt=plistlib.FMT_XML, sort_keys=True)
-              print(f"Wrote {out_path} -> CFBundleIdentifier={data['CFBundleIdentifier']}")
 
-          rewrite_clean_plist("build/Payload/MagicV2Ray.app", app_bid, "MagicV2Ray", "APPL", "Magic V2Ray", True)
-          rewrite_clean_plist("build/Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex", ext_bid, "PacketTunnel", "XPC!", "PacketTunnel", False)
+          rewrite_plist("build/Payload/VT0NShield.app", app_bid, "VT0NShield", "APPL", "VT0N Shield", True)
+          rewrite_plist("build/Payload/VT0NShield.app/PlugIns/PacketTunnel.appex", ext_bid, "PacketTunnel", "XPC!", "PacketTunnel", False)
           PY
-          python3 /tmp/rewrite_plists.py
+          python3 /tmp/rewrite_vt0n_plists.py
+          rm -f /tmp/rewrite_vt0n_plists.py
 
           plutil -lint "$APP/Info.plist" "$EXT/Info.plist"
           xattr -cr build/Payload
           find build/Payload -type d -exec chmod 755 {} +
           find build/Payload -type f -exec chmod 644 {} +
-          chmod 755 "$APP/MagicV2Ray" "$EXT/PacketTunnel"
+          chmod 755 "$APP/VT0NShield" "$EXT/PacketTunnel"
 
-          (cd build && ditto -c -k --norsrc --keepParent Payload MagicV2Ray-v8-iOS-Ready-XML-Unsigned.ipa)
+          (cd build && ditto -c -k --norsrc --keepParent Payload VT0NShield-v1.0-Ready-XML-Unsigned.ipa)
 
           plutil -convert binary1 "$APP/Info.plist" "$EXT/Info.plist"
           plutil -lint "$APP/Info.plist" "$EXT/Info.plist"
-
-          if [ -d "$APP/Frameworks" ]; then
-            for FW in "$APP/Frameworks"/*.framework "$APP/Frameworks"/*.dylib; do
-              [ -e "$FW" ] || continue
-              codesign --force --sign - "$FW"
-            done
-          fi
-          if [ -f "PacketTunnel/PacketTunnel.entitlements" ]; then
-            codesign --force --sign - --entitlements PacketTunnel/PacketTunnel.entitlements "$EXT"
-          else
-            codesign --force --sign - "$EXT"
-          fi
-          if [ -f "MagicV2Ray/MagicV2Ray.entitlements" ]; then
-            codesign --force --sign - --entitlements MagicV2Ray/MagicV2Ray.entitlements "$APP"
-          else
-            codesign --force --sign - "$APP"
-          fi
-
+          codesign --force --sign - --entitlements PacketTunnel/PacketTunnel.entitlements "$EXT"
+          codesign --force --sign - --entitlements VT0NShield/VT0NShield.entitlements "$APP"
           codesign -dv "$APP" 2>&1 | tee /tmp/cs_app.txt
           codesign -dv "$EXT" 2>&1 | tee /tmp/cs_ext.txt
           if grep "Info.plist=not bound" /tmp/cs_app.txt /tmp/cs_ext.txt >/dev/null 2>&1; then
-            echo "ERROR: Info.plist is not bound in codesign output!"
+            echo "ERROR: Info.plist=not bound!"
             exit 1
           fi
+          (cd build && ditto -c -k --norsrc --keepParent Payload VT0NShield-v1.0-Ready-AdHoc.ipa)
 
-          (cd build && ditto -c -k --norsrc --keepParent Payload MagicV2Ray-v8-iOS-Ready-AdHoc.ipa)
-
-          cat <<'PY' > /tmp/build_udid_entitlements.py
+          cat <<'PY' > /tmp/build_udid_ent.py
           import os, plistlib
-
           app_bid = os.environ["EFFECTIVE_BUNDLE_ID"]
           ext_bid = os.environ["EFFECTIVE_EXT_BUNDLE_ID"]
           app_grp = os.environ["EFFECTIVE_APP_GROUP"]
-
-          def build_entitlements(orig_path, prov_plist_path, bid, grp, out_path):
-              orig = {}
-              if os.path.isfile(orig_path):
-                  with open(orig_path, "rb") as f:
-                      orig = plistlib.load(f)
-              with open(prov_plist_path, "rb") as f:
+          def build_ent(prov_path, bid, out_path):
+              with open(prov_path, "rb") as f:
                   prov = plistlib.load(f)
-              p_ents = prov.get("Entitlements", {})
-              team_id = p_ents.get("com.apple.developer.team-identifier") or (prov.get("TeamIdentifier") or [""])[0]
+              pe = prov.get("Entitlements", {})
+              team = pe.get("com.apple.developer.team-identifier") or (prov.get("TeamIdentifier") or [""])[0]
               out = {
-                  "application-identifier": f"{team_id}.{bid}",
-                  "com.apple.developer.team-identifier": team_id,
-                  "get-task-allow": bool(p_ents.get("get-task-allow", False)),
-                  "com.apple.security.application-groups": [grp],
+                  "application-identifier": f"{team}.{bid}",
+                  "com.apple.developer.team-identifier": team,
+                  "get-task-allow": bool(pe.get("get-task-allow", False)),
+                  "com.apple.security.application-groups": [app_grp],
+                  "com.apple.developer.networking.networkextension": ["packet-tunnel-provider"],
+                  "com.apple.developer.networking.vpn.api": ["allow-vpn"],
               }
-              if "keychain-access-groups" in p_ents:
-                  out["keychain-access-groups"] = p_ents["keychain-access-groups"]
-              orig_ne = orig.get("com.apple.developer.networking.networkextension", ["packet-tunnel-provider"])
-              if isinstance(orig_ne, list) and "packet-tunnel-provider" not in orig_ne:
-                  orig_ne = list(orig_ne) + ["packet-tunnel-provider"]
-              p_ne = p_ents.get("com.apple.developer.networking.networkextension")
-              if isinstance(p_ne, list) and p_ne:
-                  inter = [x for x in orig_ne if x in p_ne]
-                  out["com.apple.developer.networking.networkextension"] = inter if inter else orig_ne
-              else:
-                  out["com.apple.developer.networking.networkextension"] = orig_ne
-              if "com.apple.developer.networking.vpn.api" in orig and "com.apple.developer.networking.vpn.api" in p_ents:
-                  out["com.apple.developer.networking.vpn.api"] = orig["com.apple.developer.networking.vpn.api"]
+              if "keychain-access-groups" in pe:
+                  out["keychain-access-groups"] = pe["keychain-access-groups"]
               with open(out_path, "wb") as f:
                   plistlib.dump(out, f, fmt=plistlib.FMT_XML, sort_keys=True)
-
-          build_entitlements("MagicV2Ray/MagicV2Ray.entitlements", "/tmp/main_prov.plist", app_bid, app_grp, "/tmp/app_signed.entitlements")
-          build_entitlements("PacketTunnel/PacketTunnel.entitlements", "/tmp/ext_prov.plist", ext_bid, app_grp, "/tmp/ext_signed.entitlements")
+          build_ent("/tmp/main_prov.plist", app_bid, "/tmp/app_signed.entitlements")
+          build_ent("/tmp/ext_prov.plist", ext_bid, "/tmp/ext_signed.entitlements")
           PY
 
           if [ "$SIGN_MODE" = "udid" ]; then
-            echo "=== Signing native UDID IPA directly on macOS ==="
-            python3 /tmp/build_udid_entitlements.py
+            python3 /tmp/build_udid_ent.py
             cp /tmp/main.mobileprovision "$APP/embedded.mobileprovision"
             cp /tmp/ext.mobileprovision "$EXT/embedded.mobileprovision"
-
             KEYCHAIN="/tmp/udid_build.keychain-db"
-            cleanup_keychain() {
+            cleanup_kc() {
               security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
               rm -f /tmp/udid.p12 /tmp/wwdr3.cer /tmp/wwdr4.cer
             }
-            trap cleanup_keychain EXIT
-
+            trap cleanup_kc EXIT
             security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
             security create-keychain -p "cm_temp_pass" "$KEYCHAIN"
             security set-keychain-settings -lut 3600 "$KEYCHAIN"
             security unlock-keychain -p "cm_temp_pass" "$KEYCHAIN"
             curl -fsSL https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer -o /tmp/wwdr3.cer && security import /tmp/wwdr3.cer -k "$KEYCHAIN" >/dev/null 2>&1 || true
-            curl -fsSL https://www.apple.com/certificateauthority/AppleWWDRCAG4.cer -o /tmp/wwdr4.cer && security import /tmp/wwdr4.cer -k "$KEYCHAIN" >/dev/null 2>&1 || true
             security import /tmp/udid.p12 -k "$KEYCHAIN" -P "${UDID_P12_PASSWORD:-}" -T /usr/bin/codesign -T /usr/bin/security
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "cm_temp_pass" "$KEYCHAIN" >/dev/null
             EXISTING_KC=$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
             # shellcheck disable=SC2086
             security list-keychains -d user -s "$KEYCHAIN" $EXISTING_KC
-
             SIGN_SHA1=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '!f && /^[[:space:]]*[0-9]+\)/ {print $2; f=1}')
-            if [ -z "$SIGN_SHA1" ]; then
-              SIGN_SHA1=$(security find-identity -p codesigning "$KEYCHAIN" | awk '!f && /^[[:space:]]*[0-9]+\)/ {print $2; f=1}')
-            fi
             test -n "$SIGN_SHA1"
-
-            for FW_DIR in "$EXT/Frameworks" "$APP/Frameworks"; do
-              if [ -d "$FW_DIR" ]; then
-                for FW in "$FW_DIR"/*.framework "$FW_DIR"/*.dylib; do
-                  [ -e "$FW" ] || continue
-                  codesign --force --sign "$SIGN_SHA1" --keychain "$KEYCHAIN" "$FW"
-                done
-              fi
-            done
             codesign --force --sign "$SIGN_SHA1" --keychain "$KEYCHAIN" --entitlements /tmp/ext_signed.entitlements --generate-entitlement-der "$EXT"
             codesign --force --sign "$SIGN_SHA1" --keychain "$KEYCHAIN" --entitlements /tmp/app_signed.entitlements --generate-entitlement-der "$APP"
-            (cd build && ditto -c -k --norsrc --keepParent Payload MagicV2Ray-v8-iOS-UDID-Signed.ipa)
+            (cd build && ditto -c -k --norsrc --keepParent Payload VT0NShield-v1.0-UDID-Signed.ipa)
           fi
 
-          cat <<'PY' > /tmp/audit_zip.py
-          import sys, zipfile
-
-          ipa = sys.argv[1]
-          with zipfile.ZipFile(ipa, "r") as zf:
-              names = zf.namelist()
-              assert not any("\\" in n for n in names), f"Backslash found in {ipa}"
-              assert not any(n.startswith("Payload/MagicV2Ray.app/Resources/") for n in names), f"Forbidden Resources/ folder found in {ipa}"
-              s = set(names)
-              for req in [
-                  "Payload/MagicV2Ray.app/Info.plist",
-                  "Payload/MagicV2Ray.app/PkgInfo",
-                  "Payload/MagicV2Ray.app/MagicV2Ray",
-                  "Payload/MagicV2Ray.app/webroot/vt0n-helper.js",
-                  "Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex/Info.plist",
-                  "Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex/PacketTunnel",
-              ]:
-                  assert req in s, f"Missing exact entry {req} in {ipa}"
-              assert any(n.startswith("Payload/MagicV2Ray.app/webroot/") for n in names), f"Missing webroot in {ipa}"
-              assert any(n.endswith("/geoip.dat") for n in names), f"Missing geoip.dat in {ipa}"
-              assert any(n.endswith("/geosite.dat") for n in names), f"Missing geosite.dat in {ipa}"
-          print(f"ZIP AUDIT PASS: {ipa}")
-          PY
-
-          cat <<'SWIFT' > /tmp/sim_check.swift
+          cat <<'SWIFT' > /tmp/sim_vt0n.swift
           import Darwin
           import Foundation
 
-          let expectedAppID = ProcessInfo.processInfo.environment["EFFECTIVE_BUNDLE_ID"]!
-          let expectedExtID = ProcessInfo.processInfo.environment["EFFECTIVE_EXT_BUNDLE_ID"]!
-          let rootDir = CommandLine.arguments[1]
+          let appID = ProcessInfo.processInfo.environment["EFFECTIVE_BUNDLE_ID"]!
+          let extID = ProcessInfo.processInfo.environment["EFFECTIVE_EXT_BUNDLE_ID"]!
+          let root = CommandLine.arguments[1]
 
-          func verifyBundle(at path: String, expectedID: String, expectedExe: String, requireSceneManifest: Bool) {
+          func check(_ path: String, _ id: String, _ exe: String) {
               let url = URL(fileURLWithPath: path)
-              let plistURL = url.appendingPathComponent("Info.plist")
-              guard let data = try? Data(contentsOf: plistURL),
-                    let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any],
-                    let plistID = dict["CFBundleIdentifier"] as? String,
-                    plistID == expectedID else {
-                  fputs("SIM FAIL: Info.plist CFBundleIdentifier mismatch at \(plistURL.path)\n", stderr)
+              guard let b = Bundle(url: url), b.bundleIdentifier == id else {
+                  fputs("CFBUNDLE FAIL at \(path)\n", stderr)
                   exit(1)
               }
-              if requireSceneManifest {
-                  guard let manifest = dict["UIApplicationSceneManifest"] as? [String: Any],
-                        let configs = manifest["UISceneConfigurations"] as? [String: Any],
-                        let roles = configs["UIWindowSceneSessionRoleApplication"] as? [[String: Any]],
-                        let first = roles.first,
-                        (first["UISceneDelegateClassName"] as? String) == "MagicV2RaySceneDelegate" else {
-                      fputs("SIM FAIL: Missing UIApplicationSceneManifest -> MagicV2RaySceneDelegate in \(plistURL.path)\n", stderr)
-                      exit(1)
-                  }
-                  print("UISCENE MANIFEST PASS: \(plistURL.path) -> MagicV2RaySceneDelegate")
-              }
-              guard let bundle = Bundle(url: url), let bid = bundle.bundleIdentifier, bid == expectedID else {
-                  fputs("SIM FAIL: Foundation.Bundle returned \(String(describing: Bundle(url: url)?.bundleIdentifier)) != \(expectedID)\n", stderr)
-                  exit(1)
-              }
-              guard let exeURL = bundle.executableURL,
-                    exeURL.lastPathComponent == expectedExe,
+              guard let exeURL = b.executableURL, exeURL.lastPathComponent == exe,
                     FileManager.default.isExecutableFile(atPath: exeURL.path) else {
-                  fputs("SIM FAIL: Missing executable in \(path)\n", stderr)
+                  fputs("EXE FAIL at \(path)\n", stderr)
                   exit(1)
               }
-              print("CFBUNDLE PASS: \(path) -> \(bid) (\(exeURL.lastPathComponent))")
+              print("CFBUNDLE PASS: \(path) -> \(id) (\(exe))")
           }
-
-          let appPath = rootDir + "/Payload/MagicV2Ray.app"
-          verifyBundle(at: appPath, expectedID: expectedAppID, expectedExe: "MagicV2Ray", requireSceneManifest: true)
-          verifyBundle(at: appPath + "/PlugIns/PacketTunnel.appex", expectedID: expectedExtID, expectedExe: "PacketTunnel", requireSceneManifest: false)
-          let webItems = (try? FileManager.default.contentsOfDirectory(atPath: appPath + "/webroot")) ?? []
-          guard !webItems.isEmpty else {
-              fputs("SIM FAIL: Missing webroot\n", stderr)
-              exit(1)
-          }
-          print("WEBROOT PASS: \(webItems.count) items")
+          check(root + "/Payload/VT0NShield.app", appID, "VT0NShield")
+          check(root + "/Payload/VT0NShield.app/PlugIns/PacketTunnel.appex", extID, "PacketTunnel")
           SWIFT
 
           cd build
           for IPA in *.ipa; do
             echo "=== Auditing ${IPA} ==="
-            rm -rf /tmp/ios_sim
-            mkdir -p /tmp/ios_sim
+            rm -rf /tmp/ios_sim && mkdir -p /tmp/ios_sim
             ditto -x -k "$IPA" /tmp/ios_sim
-            python3 /tmp/audit_zip.py "$IPA"
-            swift /tmp/sim_check.swift /tmp/ios_sim
-            if [ "$IPA" != "MagicV2Ray-v8-iOS-Ready-XML-Unsigned.ipa" ]; then
-              codesign --verify --deep --strict --verbose=2 /tmp/ios_sim/Payload/MagicV2Ray.app
+            swift /tmp/sim_vt0n.swift /tmp/ios_sim
+            if [ "$IPA" != "VT0NShield-v1.0-Ready-XML-Unsigned.ipa" ]; then
+              codesign --verify --deep --strict --verbose=2 /tmp/ios_sim/Payload/VT0NShield.app
             fi
           done
-          rm -rf /tmp/ios_sim /tmp/sim_check.swift /tmp/audit_zip.py /tmp/patch_project.py \
-            /tmp/prep_source_plists.py /tmp/rewrite_plists.py /tmp/build_udid_entitlements.py \
-            /tmp/inspect_profile.py /tmp/fix_bundle_layout.py /tmp/flatten_appresources
+          rm -rf /tmp/ios_sim /tmp/sim_vt0n.swift /tmp/build_udid_ent.py
           ls -lh *.ipa
     artifacts:
-      - work/MagicV2Ray-iOS/ios/build/*.ipa
+      - vt0n_build/ios/build/*.ipa
