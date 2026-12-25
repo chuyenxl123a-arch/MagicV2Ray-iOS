@@ -19,9 +19,82 @@ workflows:
       - name: Extract zip and detect signing mode
         script: |
           set -euo pipefail
-          rm -rf work /tmp/udid.p12 /tmp/main.mobileprovision /tmp/ext.mobileprovision /tmp/main_prov.plist /tmp/ext_prov.plist /tmp/effective_ids.env
+          rm -rf work /tmp/udid.p12 /tmp/main.mobileprovision /tmp/ext.mobileprovision \
+            /tmp/main_prov.plist /tmp/ext_prov.plist /tmp/effective_ids.env /tmp/inspect_profile.py
           unzip -qo MagicV2Ray-iOS-v8.0-GitHub.zip -d work
           ls -la work/MagicV2Ray-iOS
+
+          cat <<'PY' > /tmp/inspect_profile.py
+          import os, plistlib, sys
+
+          default_bid = os.environ.get("BUNDLE_ID", "com.custom.magicv2ray").strip()
+          default_grp = os.environ.get("APP_GROUP_ID", "group.com.custom.magicv2ray").strip()
+
+          with open("/tmp/main_prov.plist", "rb") as f:
+              main_prov = plistlib.load(f)
+          with open("/tmp/ext_prov.plist", "rb") as f:
+              ext_prov = plistlib.load(f)
+
+          main_ents = main_prov.get("Entitlements", {})
+          ext_ents = ext_prov.get("Entitlements", {})
+          main_team = main_ents.get("com.apple.developer.team-identifier") or (main_prov.get("TeamIdentifier") or [""])[0]
+          ext_team = ext_ents.get("com.apple.developer.team-identifier") or (ext_prov.get("TeamIdentifier") or [""])[0]
+
+          def strip_team(app_id, team):
+              prefix = f"{team}."
+              return app_id[len(prefix):] if team and app_id.startswith(prefix) else app_id
+
+          main_pat = strip_team(main_ents.get("application-identifier", "*"), main_team)
+          ext_pat = strip_team(ext_ents.get("application-identifier", "*"), ext_team)
+
+          if main_pat == "*":
+              eff_bid = default_bid
+          elif main_pat.endswith(".*"):
+              base = main_pat[:-1]
+              eff_bid = default_bid if default_bid.startswith(base) else f"{base}magicv2ray"
+          else:
+              eff_bid = main_pat
+
+          if ext_pat == "*":
+              eff_ext_bid = f"{eff_bid}.tunnel"
+          elif ext_pat.endswith(".*"):
+              base = ext_pat[:-1]
+              candidate = f"{eff_bid}.tunnel"
+              if candidate.startswith(base):
+                  eff_ext_bid = candidate
+              else:
+                  print(f"ERROR: Ho so ext ({ext_pat}) khong khop tien to voi App chinh ({eff_bid}).", file=sys.stderr)
+                  sys.exit(1)
+          else:
+              eff_ext_bid = ext_pat
+              if not eff_ext_bid.startswith(f"{eff_bid}."):
+                  print(
+                      f"ERROR: Ho so .mobileprovision la App ID co dinh ({main_pat}), khong phai Wildcard (*). "
+                      "Can nap them bien UDID_EXT_PROVISION_BASE64 cho PacketTunnel hoac dung chung chi Wildcard.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          allowed_groups = main_ents.get("com.apple.security.application-groups")
+          eff_grp = default_grp
+          if isinstance(allowed_groups, list) and allowed_groups:
+              if "*" not in allowed_groups and default_grp not in allowed_groups:
+                  matched = any(g.endswith(".*") and default_grp.startswith(g[:-1]) for g in allowed_groups)
+                  if not matched:
+                      first = allowed_groups[0]
+                      eff_grp = f"{first[:-1]}magicv2ray" if first.endswith(".*") else first
+
+          print(f"Profile Team ID     : {main_team}")
+          print(f"Effective Bundle ID : {eff_bid}")
+          print(f"Effective Ext ID    : {eff_ext_bid}")
+          print(f"Effective App Group : {eff_grp}")
+
+          with open("/tmp/effective_ids.env", "w", encoding="utf-8") as out:
+              out.write('export SIGN_MODE="udid"\n')
+              out.write(f'export EFFECTIVE_BUNDLE_ID="{eff_bid}"\n')
+              out.write(f'export EFFECTIVE_EXT_BUNDLE_ID="{eff_ext_bid}"\n')
+              out.write(f'export EFFECTIVE_APP_GROUP="{eff_grp}"\n')
+          PY
 
           if [ -n "${UDID_P12_BASE64:-}" ] && [ -n "${UDID_PROVISION_BASE64:-}" ]; then
             echo "=== MODE: NATIVE APPLE MAC UDID SIGNING (udid_cert detected) ==="
@@ -32,89 +105,15 @@ workflows:
             else
               cp /tmp/main.mobileprovision /tmp/ext.mobileprovision
             fi
-
             security cms -D -i /tmp/main.mobileprovision > /tmp/main_prov.plist
             security cms -D -i /tmp/ext.mobileprovision > /tmp/ext_prov.plist
-
-            python3 - <<'PY'
-            import os, plistlib, sys
-
-            default_bid = os.environ.get("BUNDLE_ID", "com.custom.magicv2ray").strip()
-            default_grp = os.environ.get("APP_GROUP_ID", "group.com.custom.magicv2ray").strip()
-
-            with open("/tmp/main_prov.plist", "rb") as f:
-                main_prov = plistlib.load(f)
-            with open("/tmp/ext_prov.plist", "rb") as f:
-                ext_prov = plistlib.load(f)
-
-            main_ents = main_prov.get("Entitlements", {})
-            ext_ents = ext_prov.get("Entitlements", {})
-            main_team = main_ents.get("com.apple.developer.team-identifier") or (main_prov.get("TeamIdentifier") or [""])[0]
-            ext_team = ext_ents.get("com.apple.developer.team-identifier") or (ext_prov.get("TeamIdentifier") or [""])[0]
-
-            def strip_team(app_id, team):
-                prefix = f"{team}."
-                return app_id[len(prefix):] if team and app_id.startswith(prefix) else app_id
-
-            main_pat = strip_team(main_ents.get("application-identifier", "*"), main_team)
-            ext_pat = strip_team(ext_ents.get("application-identifier", "*"), ext_team)
-
-            if main_pat == "*":
-                eff_bid = default_bid
-            elif main_pat.endswith(".*"):
-                base = main_pat[:-1]
-                eff_bid = default_bid if default_bid.startswith(base) else f"{base}magicv2ray"
-            else:
-                eff_bid = main_pat
-
-            if ext_pat == "*":
-                eff_ext_bid = f"{eff_bid}.tunnel"
-            elif ext_pat.endswith(".*"):
-                base = ext_pat[:-1]
-                candidate = f"{eff_bid}.tunnel"
-                if candidate.startswith(base):
-                    eff_ext_bid = candidate
-                else:
-                    print(f"ERROR: Ho so ext ({ext_pat}) khong khop tien to voi App chinh ({eff_bid}).", file=sys.stderr)
-                    sys.exit(1)
-            else:
-                eff_ext_bid = ext_pat
-                if not eff_ext_bid.startswith(f"{eff_bid}."):
-                    print(
-                        f"ERROR: Ho so .mobileprovision la App ID co dinh ({main_pat}), khong phai Wildcard (*). "
-                        "Can nap them bien UDID_EXT_PROVISION_BASE64 cho PacketTunnel hoac dung chung chi Wildcard.",
-                        file=sys.stderr,
-                    )
-                    sys.exit(1)
-
-            allowed_groups = main_ents.get("com.apple.security.application-groups")
-            eff_grp = default_grp
-            if isinstance(allowed_groups, list) and allowed_groups:
-                if "*" not in allowed_groups and default_grp not in allowed_groups:
-                    matched = any(g.endswith(".*") and default_grp.startswith(g[:-1]) for g in allowed_groups)
-                    if not matched:
-                        first = allowed_groups[0]
-                        eff_grp = f"{first[:-1]}magicv2ray" if first.endswith(".*") else first
-
-            print(f"Profile Team ID     : {main_team}")
-            print(f"Effective Bundle ID : {eff_bid}")
-            print(f"Effective Ext ID    : {eff_ext_bid}")
-            print(f"Effective App Group : {eff_grp}")
-
-            with open("/tmp/effective_ids.env", "w", encoding="utf-8") as out:
-                out.write('export SIGN_MODE="udid"\n')
-                out.write(f'export EFFECTIVE_BUNDLE_ID="{eff_bid}"\n')
-                out.write(f'export EFFECTIVE_EXT_BUNDLE_ID="{eff_ext_bid}"\n')
-                out.write(f'export EFFECTIVE_APP_GROUP="{eff_grp}"\n')
-            PY
+            python3 /tmp/inspect_profile.py
           else
-            echo "=== MODE: DUAL VERIFIED IPA (Chua nap udid_cert -> bo qua ky UDID tren Mac, xuat ca 2 ban IPA chong loi cong cu ky) ==="
-            cat <<EOF > /tmp/effective_ids.env
-export SIGN_MODE="dual_ready"
-export EFFECTIVE_BUNDLE_ID="${BUNDLE_ID}"
-export EFFECTIVE_EXT_BUNDLE_ID="${BUNDLE_ID}.tunnel"
-export EFFECTIVE_APP_GROUP="${APP_GROUP_ID}"
-EOF
+            echo "=== MODE: DUAL VERIFIED IPA (Chua nap udid_cert -> xuat 2 ban IPA chong loi cong cu ky) ==="
+            printf 'export SIGN_MODE="dual_ready"\n' > /tmp/effective_ids.env
+            printf 'export EFFECTIVE_BUNDLE_ID="%s"\n' "${BUNDLE_ID}" >> /tmp/effective_ids.env
+            printf 'export EFFECTIVE_EXT_BUNDLE_ID="%s.tunnel"\n' "${BUNDLE_ID}" >> /tmp/effective_ids.env
+            printf 'export EFFECTIVE_APP_GROUP="%s"\n' "${APP_GROUP_ID}" >> /tmp/effective_ids.env
           fi
           cat /tmp/effective_ids.env
       - name: Apply effective Bundle ID and App Group ID
@@ -197,7 +196,7 @@ EOF
           echo "Detected iOS SDK version: ${IOS_SDK_VER}"
 
           # 1. Giu nguyen ban va WebViewController.swift, ghim Tun2SocksKit 5.16.0 va tat embed static framework
-          python3 - <<'PY'
+          cat <<'PY' > /tmp/patch_project.py
           import re
 
           wvc_path = "MagicV2Ray/WebViewController.swift"
@@ -216,12 +215,13 @@ EOF
           )
           open(proj_path, "w", encoding="utf-8").write(proj)
           PY
+          python3 /tmp/patch_project.py
 
           # 2. Sinh du an Xcode, chuan hoa Info.plist nguon truoc khi archive
           rm -rf MagicV2Ray.xcodeproj build/DerivedData/SourcePackages build/MagicV2Ray.xcarchive
           xcodegen generate
 
-          python3 - <<'PY'
+          cat <<'PY' > /tmp/prep_source_plists.py
           import os, plistlib
 
           app_bid = os.environ["EFFECTIVE_BUNDLE_ID"]
@@ -247,6 +247,7 @@ EOF
           ensure_source_plist("MagicV2Ray/Info.plist", app_bid, "MagicV2Ray", "APPL", "Magic V2Ray")
           ensure_source_plist("PacketTunnel/Info.plist", ext_bid, "PacketTunnel", "XPC!", "PacketTunnel")
           PY
+          python3 /tmp/prep_source_plists.py
 
           # 3. Bien dich Release Archive chuan cua Apple
           xcodebuild archive \
@@ -268,8 +269,8 @@ EOF
           fi
           test -d "$SRC_APP"
 
-          # 4. Chuan hoa goi goc Payload_Clean (giu 100% webroot, MagicCore da link cung va PacketTunnel.appex)
-          rm -rf build/Payload build/Payload_XML build/*.ipa
+          # 4. Chuan hoa Payload/MagicV2Ray.app (giu 100% webroot, MagicCore da link cung va PacketTunnel.appex)
+          rm -rf build/Payload build/*.ipa
           mkdir -p build/Payload
           cp -R "$SRC_APP" build/Payload/MagicV2Ray.app
           APP="build/Payload/MagicV2Ray.app"
@@ -301,7 +302,7 @@ EOF
           find "$APP" \( -name "_CodeSignature" -o -name "embedded.mobileprovision" -o -name ".DS_Store" \) -prune -exec rm -rf {} +
 
           # 5. Ghi Info.plist chuan khong con bien $(...)
-          python3 - <<'PY'
+          cat <<'PY' > /tmp/rewrite_plists.py
           import os, plistlib
 
           app_bid = os.environ["EFFECTIVE_BUNDLE_ID"]
@@ -362,6 +363,7 @@ EOF
           rewrite_clean_plist("build/Payload/MagicV2Ray.app", app_bid, "MagicV2Ray", "APPL", "Magic V2Ray", True)
           rewrite_clean_plist("build/Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex", ext_bid, "PacketTunnel", "XPC!", "PacketTunnel", False)
           PY
+          python3 /tmp/rewrite_plists.py
 
           plutil -lint "$APP/Info.plist" "$EXT/Info.plist"
           xattr -cr build/Payload
@@ -369,10 +371,10 @@ EOF
           find build/Payload -type f -exec chmod 644 {} +
           chmod 755 "$APP/MagicV2Ray" "$EXT/PacketTunnel"
 
-          # 6. Xuat ban 1: XML1 khong chu ky (chong loi cong cu ky web/zsign bi hong binary1 hoac _CodeSignature cu)
+          # 6. Xuat ban 1: XML1 khong chu ky (du phong khi cong cu ky web/zsign bi loi binary1)
           (cd build && ditto -c -k --norsrc --keepParent Payload MagicV2Ray-v8-iOS-Ready-XML-Unsigned.ipa)
 
-          # 7. Chuyen sang Apple binary1, ky Ad-Hoc kem entitlements va xuat ban 2 (chong loi Info.plist=not bound)
+          # 7. Chuyen sang Apple binary1, ky Ad-Hoc kem entitlements va xuat ban 2
           plutil -convert binary1 "$APP/Info.plist" "$EXT/Info.plist"
           plutil -lint "$APP/Info.plist" "$EXT/Info.plist"
 
@@ -382,10 +384,17 @@ EOF
               codesign --force --sign - "$FW"
             done
           fi
-          codesign --force --sign - --entitlements PacketTunnel/PacketTunnel.entitlements "$EXT"
-          codesign --force --sign - --entitlements MagicV2Ray/MagicV2Ray.entitlements "$APP"
+          if [ -f "PacketTunnel/PacketTunnel.entitlements" ]; then
+            codesign --force --sign - --entitlements PacketTunnel/PacketTunnel.entitlements "$EXT"
+          else
+            codesign --force --sign - "$EXT"
+          fi
+          if [ -f "MagicV2Ray/MagicV2Ray.entitlements" ]; then
+            codesign --force --sign - --entitlements MagicV2Ray/MagicV2Ray.entitlements "$APP"
+          else
+            codesign --force --sign - "$APP"
+          fi
 
-          # Kiem tra bat buoc Info.plist phai duoc bound vao chu ky (tranh loi IXErrorDomain Code=13 tren iOS 26/27)
           codesign -dv "$APP" 2>&1 | tee /tmp/cs_app.txt
           codesign -dv "$EXT" 2>&1 | tee /tmp/cs_ext.txt
           if grep -q "Info.plist=not bound" /tmp/cs_app.txt /tmp/cs_ext.txt; then
@@ -395,51 +404,52 @@ EOF
 
           (cd build && ditto -c -k --norsrc --keepParent Payload MagicV2Ray-v8-iOS-Ready-AdHoc.ipa)
 
-          # 8. Neu da nap udid_cert -> Ky luon ban 3 bang Apple codesign goc tren Mac (bo qua moi cong cu ky ngoai)
+          # 8. Chuan bi script tao entitlements cho che do ky UDID goc bang Apple codesign
+          cat <<'PY' > /tmp/build_udid_entitlements.py
+          import os, plistlib
+
+          app_bid = os.environ["EFFECTIVE_BUNDLE_ID"]
+          ext_bid = os.environ["EFFECTIVE_EXT_BUNDLE_ID"]
+          app_grp = os.environ["EFFECTIVE_APP_GROUP"]
+
+          def build_entitlements(orig_path, prov_plist_path, bid, grp, out_path):
+              orig = {}
+              if os.path.isfile(orig_path):
+                  with open(orig_path, "rb") as f:
+                      orig = plistlib.load(f)
+              with open(prov_plist_path, "rb") as f:
+                  prov = plistlib.load(f)
+              p_ents = prov.get("Entitlements", {})
+              team_id = p_ents.get("com.apple.developer.team-identifier") or (prov.get("TeamIdentifier") or [""])[0]
+              out = {
+                  "application-identifier": f"{team_id}.{bid}",
+                  "com.apple.developer.team-identifier": team_id,
+                  "get-task-allow": bool(p_ents.get("get-task-allow", False)),
+                  "com.apple.security.application-groups": [grp],
+              }
+              if "keychain-access-groups" in p_ents:
+                  out["keychain-access-groups"] = p_ents["keychain-access-groups"]
+              orig_ne = orig.get("com.apple.developer.networking.networkextension", ["packet-tunnel-provider"])
+              if isinstance(orig_ne, list) and "packet-tunnel-provider" not in orig_ne:
+                  orig_ne = list(orig_ne) + ["packet-tunnel-provider"]
+              p_ne = p_ents.get("com.apple.developer.networking.networkextension")
+              if isinstance(p_ne, list) and p_ne:
+                  inter = [x for x in orig_ne if x in p_ne]
+                  out["com.apple.developer.networking.networkextension"] = inter if inter else orig_ne
+              else:
+                  out["com.apple.developer.networking.networkextension"] = orig_ne
+              if "com.apple.developer.networking.vpn.api" in orig and "com.apple.developer.networking.vpn.api" in p_ents:
+                  out["com.apple.developer.networking.vpn.api"] = orig["com.apple.developer.networking.vpn.api"]
+              with open(out_path, "wb") as f:
+                  plistlib.dump(out, f, fmt=plistlib.FMT_XML, sort_keys=True)
+
+          build_entitlements("MagicV2Ray/MagicV2Ray.entitlements", "/tmp/main_prov.plist", app_bid, app_grp, "/tmp/app_signed.entitlements")
+          build_entitlements("PacketTunnel/PacketTunnel.entitlements", "/tmp/ext_prov.plist", ext_bid, app_grp, "/tmp/ext_signed.entitlements")
+          PY
+
           if [ "$SIGN_MODE" = "udid" ]; then
             echo "=== Signing native UDID IPA directly on macOS ==="
-            python3 - <<'PY'
-            import os, plistlib
-
-            app_bid = os.environ["EFFECTIVE_BUNDLE_ID"]
-            ext_bid = os.environ["EFFECTIVE_EXT_BUNDLE_ID"]
-            app_grp = os.environ["EFFECTIVE_APP_GROUP"]
-
-            def build_entitlements(orig_path, prov_plist_path, bid, grp, out_path):
-                orig = {}
-                if os.path.isfile(orig_path):
-                    with open(orig_path, "rb") as f:
-                        orig = plistlib.load(f)
-                with open(prov_plist_path, "rb") as f:
-                    prov = plistlib.load(f)
-                p_ents = prov.get("Entitlements", {})
-                team_id = p_ents.get("com.apple.developer.team-identifier") or (prov.get("TeamIdentifier") or [""])[0]
-                out = {
-                    "application-identifier": f"{team_id}.{bid}",
-                    "com.apple.developer.team-identifier": team_id,
-                    "get-task-allow": bool(p_ents.get("get-task-allow", False)),
-                    "com.apple.security.application-groups": [grp],
-                }
-                if "keychain-access-groups" in p_ents:
-                    out["keychain-access-groups"] = p_ents["keychain-access-groups"]
-                orig_ne = orig.get("com.apple.developer.networking.networkextension", ["packet-tunnel-provider"])
-                if isinstance(orig_ne, list) and "packet-tunnel-provider" not in orig_ne:
-                    orig_ne = list(orig_ne) + ["packet-tunnel-provider"]
-                p_ne = p_ents.get("com.apple.developer.networking.networkextension")
-                if isinstance(p_ne, list) and p_ne:
-                    inter = [x for x in orig_ne if x in p_ne]
-                    out["com.apple.developer.networking.networkextension"] = inter if inter else orig_ne
-                else:
-                    out["com.apple.developer.networking.networkextension"] = orig_ne
-                if "com.apple.developer.networking.vpn.api" in orig and "com.apple.developer.networking.vpn.api" in p_ents:
-                    out["com.apple.developer.networking.vpn.api"] = orig["com.apple.developer.networking.vpn.api"]
-                with open(out_path, "wb") as f:
-                    plistlib.dump(out, f, fmt=plistlib.FMT_XML, sort_keys=True)
-
-            build_entitlements("MagicV2Ray/MagicV2Ray.entitlements", "/tmp/main_prov.plist", app_bid, app_grp, "/tmp/app_signed.entitlements")
-            build_entitlements("PacketTunnel/PacketTunnel.entitlements", "/tmp/ext_prov.plist", ext_bid, app_grp, "/tmp/ext_signed.entitlements")
-            PY
-
+            python3 /tmp/build_udid_entitlements.py
             cp /tmp/main.mobileprovision "$APP/embedded.mobileprovision"
             cp /tmp/ext.mobileprovision "$EXT/embedded.mobileprovision"
 
@@ -482,7 +492,25 @@ EOF
           fi
 
           # 9. MO PHONG KIEM DINH CFBUNDLE + ZIP + CODESIGN TREN TAT CA TEP IPA THANH PHAM
-          cd build
+          cat <<'PY' > /tmp/audit_zip.py
+          import sys, zipfile
+
+          ipa = sys.argv[1]
+          with zipfile.ZipFile(ipa, "r") as zf:
+              names = zf.namelist()
+              assert not any("\\" in n for n in names), f"Backslash found in {ipa}"
+              s = set(names)
+              for req in [
+                  "Payload/MagicV2Ray.app/Info.plist",
+                  "Payload/MagicV2Ray.app/MagicV2Ray",
+                  "Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex/Info.plist",
+                  "Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex/PacketTunnel",
+              ]:
+                  assert req in s, f"Missing exact entry {req} in {ipa}"
+              assert any(n.startswith("Payload/MagicV2Ray.app/webroot/") for n in names), f"Missing webroot in {ipa}"
+          print(f"ZIP AUDIT PASS: {ipa}")
+          PY
+
           cat <<'SWIFT' > /tmp/sim_check.swift
           import Darwin
           import Foundation
@@ -517,34 +545,20 @@ EOF
           print("WEBROOT PASS: \(webItems.count) items")
           SWIFT
 
+          cd build
           for IPA in *.ipa; do
             echo "=== Auditing ${IPA} ==="
             rm -rf /tmp/ios_sim
             mkdir -p /tmp/ios_sim
             ditto -x -k "$IPA" /tmp/ios_sim
-            python3 - "$IPA" <<'PY'
-            import sys, zipfile
-            ipa = sys.argv[1]
-            with zipfile.ZipFile(ipa, "r") as zf:
-                names = zf.namelist()
-                assert not any("\\" in n for n in names), f"Backslash found in {ipa}"
-                s = set(names)
-                for req in [
-                    "Payload/MagicV2Ray.app/Info.plist",
-                    "Payload/MagicV2Ray.app/MagicV2Ray",
-                    "Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex/Info.plist",
-                    "Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex/PacketTunnel",
-                ]:
-                    assert req in s, f"Missing exact entry {req} in {ipa}"
-                assert any(n.startswith("Payload/MagicV2Ray.app/webroot/") for n in names), f"Missing webroot in {ipa}"
-            print(f"ZIP AUDIT PASS: {ipa}")
-            PY
+            python3 /tmp/audit_zip.py "$IPA"
             swift /tmp/sim_check.swift /tmp/ios_sim
             if [ "$IPA" != "MagicV2Ray-v8-iOS-Ready-XML-Unsigned.ipa" ]; then
               codesign --verify --deep --strict --verbose=2 /tmp/ios_sim/Payload/MagicV2Ray.app
             fi
           done
-          rm -rf /tmp/ios_sim /tmp/sim_check.swift
+          rm -rf /tmp/ios_sim /tmp/sim_check.swift /tmp/audit_zip.py /tmp/patch_project.py \
+            /tmp/prep_source_plists.py /tmp/rewrite_plists.py /tmp/build_udid_entitlements.py /tmp/inspect_profile.py
           ls -lh *.ipa
     artifacts:
       - work/MagicV2Ray-iOS/ios/build/*.ipa
