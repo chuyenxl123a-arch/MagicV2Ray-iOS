@@ -402,7 +402,7 @@ workflows:
           mkdir -p core
           git clone --depth 1 --branch huskydg/xhuskydg \
             https://github.com/vincentng295/Xray-core.git core/xray-core
-      - name: Patch Go DNS + 5-Mode DPI Auto-Bypass, Simulate & Build MagicCore
+      - name: Patch Go DNS + 4-Mode DPI Auto-Bypass, Simulate & Build MagicCore
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
@@ -477,6 +477,18 @@ workflows:
               wsPath        string
               fingerprint   string
             }
+
+            type iosProbeCacheEntry struct {
+              bestDNS  string
+              ips      []string
+              strategy string
+              expires  time.Time
+            }
+
+            var (
+              iosProbeCacheMu sync.Mutex
+              iosProbeCache   = map[string]iosProbeCacheEntry{}
+            )
 
             type iosFragProbeConn struct {
               net.Conn
@@ -766,10 +778,9 @@ workflows:
               }
 
               tlsConn := tls.Client(baseConn, &tls.Config{
-                ServerName:         sni,
-                NextProtos:         []string{"http/1.1"},
-                InsecureSkipVerify: true,
-                MinVersion:         tls.VersionTLS12,
+                ServerName: sni,
+                NextProtos: []string{"http/1.1"},
+                MinVersion: tls.VersionTLS12,
               })
               if err := tlsConn.HandshakeContext(ctx); err != nil {
                 return false, "tls-err: " + err.Error(), time.Since(start)
@@ -824,9 +835,6 @@ workflows:
                 {name: "frag-tlshello-med", sni: meta.sni, chunkSize: 16, delay: 2 * time.Millisecond, recordSplit: false},
                 {name: "frag-1-3", sni: meta.sni, chunkSize: 3, delay: 2 * time.Millisecond, recordSplit: true},
               }
-              if meta.address != "" && !strings.EqualFold(meta.address, meta.sni) && net.ParseIP(meta.address) == nil {
-                strategies = append(strategies, strategySpec{name: "sni-bughost", sni: meta.address, chunkSize: 0, delay: 0, recordSplit: false})
-              }
 
               ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
               defer cancel()
@@ -863,7 +871,7 @@ workflows:
                 }
               }
               if winner == "" {
-                fmt.Printf("[vt0n-auto] no probe got HTTP 101 within 3.5s -> fallback to frag-tlshello-med (no PQ bloat)\n")
+                fmt.Printf("[vt0n-auto] no probe got HTTP 101 within 3.5s -> fallback to frag-tlshello-med\n")
                 return "frag-tlshello-med"
               }
               fmt.Printf("[vt0n-auto] SELECTED WINNING STRATEGY: %s\n", winner)
@@ -891,18 +899,25 @@ workflows:
                 tlsMap = map[string]interface{}{}
                 ss["tlsSettings"] = tlsMap
               }
+              // Xray 26.x da xoa hoan toan allowInsecure -> luon xoa de tranh reject cau hinh
+              delete(tlsMap, "allowInsecure")
               tlsMap["alpn"] = []interface{}{"http/1.1"}
+              // Bo fingerprint chrome PQ de tranh phinh ClientHello >1700 byte gay EOF tren 4G Viettel
               tlsMap["fingerprint"] = ""
 
               if wsMap, ok := ss["wsSettings"].(map[string]interface{}); ok && wsMap != nil {
                 if meta.wsHost != "" {
                   wsMap["host"] = meta.wsHost
-                  hdrs, ok := wsMap["headers"].(map[string]interface{})
-                  if !ok || hdrs == nil {
-                    hdrs = map[string]interface{}{}
-                    wsMap["headers"] = hdrs
+                  if hdrs, ok := wsMap["headers"].(map[string]interface{}); ok && hdrs != nil {
+                    for k := range hdrs {
+                      if strings.EqualFold(k, "host") {
+                        delete(hdrs, k)
+                      }
+                    }
+                    if len(hdrs) == 0 {
+                      delete(wsMap, "headers")
+                    }
                   }
-                  hdrs["Host"] = meta.wsHost
                 }
                 if meta.wsPath != "" {
                   wsMap["path"] = meta.wsPath
@@ -920,13 +935,6 @@ workflows:
               switch strategy {
               case "direct-tls":
                 delete(sockopt, "dialerProxy")
-                return
-              case "sni-bughost":
-                delete(sockopt, "dialerProxy")
-                if meta.address != "" {
-                  tlsMap["serverName"] = meta.address
-                  tlsMap["allowInsecure"] = true
-                }
                 return
               case "frag-tlshello-tiny":
                 fragPackets = "tlshello"
@@ -949,7 +957,6 @@ workflows:
                 "tag":      fragTag,
                 "protocol": "freedom",
                 "settings": map[string]interface{}{
-                  "domainStrategy": "UseIPv4",
                   "fragment": map[string]interface{}{
                     "packets":  fragPackets,
                     "length":   fragLen,
@@ -958,7 +965,8 @@ workflows:
                 },
                 "streamSettings": map[string]interface{}{
                   "sockopt": map[string]interface{}{
-                    "tcpNoDelay": true,
+                    "domainStrategy": "UseIPv4",
+                    "tcpNoDelay":     true,
                   },
                 },
               }
@@ -991,18 +999,54 @@ workflows:
 
               meta := iosInspectProxyOutbound(cfg)
               proxyDomain := ""
+              cacheKey := "default"
               if meta != nil {
                 proxyDomain = meta.address
-                fmt.Printf("[vt0n-auto] Active outbound: proto=%s addr=%s:%d net=%s sec=%s sni=%s wsHost=%s path=%s fp=%s\n",
-                  meta.protocol, meta.address, meta.port, meta.network, meta.security, meta.sni, meta.wsHost, meta.wsPath, meta.fingerprint)
+                cacheKey = fmt.Sprintf("%s:%d|%s|%s|%s", meta.address, meta.port, meta.network, meta.sni, meta.wsHost)
               }
 
-              bestDNS, resolvedIPs := iosPickBestDirectDNS(proxyDomain)
+              var bestDNS string
+              var resolvedIPs []string
+              var strategy string
+              cacheHit := false
+
+              iosProbeCacheMu.Lock()
+              if ent, ok := iosProbeCache[cacheKey]; ok && time.Now().Before(ent.expires) {
+                bestDNS = ent.bestDNS
+                resolvedIPs = ent.ips
+                strategy = ent.strategy
+                cacheHit = true
+              }
+              iosProbeCacheMu.Unlock()
+
+              if !cacheHit {
+                if meta != nil {
+                  fmt.Printf("[vt0n-auto] Active outbound: proto=%s addr=%s:%d net=%s sec=%s sni=%s wsHost=%s path=%s fp=%s\n",
+                    meta.protocol, meta.address, meta.port, meta.network, meta.security, meta.sni, meta.wsHost, meta.wsPath, meta.fingerprint)
+                }
+                bestDNS, resolvedIPs = iosPickBestDirectDNS(proxyDomain)
+                firstIP := ""
+                if len(resolvedIPs) > 0 {
+                  firstIP = resolvedIPs[0]
+                }
+                fmt.Printf("[vt0n-auto] Direct DNS=%s resolved(%s)=%v\n", bestDNS, proxyDomain, resolvedIPs)
+                if meta != nil && strings.EqualFold(meta.network, "ws") && strings.EqualFold(meta.security, "tls") {
+                  strategy = iosSelectBestVT0NStrategy(meta, firstIP)
+                }
+                iosProbeCacheMu.Lock()
+                iosProbeCache[cacheKey] = iosProbeCacheEntry{
+                  bestDNS:  bestDNS,
+                  ips:      resolvedIPs,
+                  strategy: strategy,
+                  expires:  time.Now().Add(45 * time.Second),
+                }
+                iosProbeCacheMu.Unlock()
+              }
+
               firstIP := ""
               if len(resolvedIPs) > 0 {
                 firstIP = resolvedIPs[0]
               }
-              fmt.Printf("[vt0n-auto] Direct DNS=%s resolved(%s)=%v\n", bestDNS, proxyDomain, resolvedIPs)
 
               dnsObj, ok := cfg["dns"].(map[string]interface{})
               if !ok || dnsObj == nil {
@@ -1091,8 +1135,7 @@ workflows:
                 }
               }
 
-              if meta != nil && strings.EqualFold(meta.network, "ws") && strings.EqualFold(meta.security, "tls") {
-                strategy := iosSelectBestVT0NStrategy(meta, firstIP)
+              if meta != nil && strategy != "" {
                 iosApplyVT0NStrategy(cfg, meta, strategy)
               }
 
@@ -1198,7 +1241,7 @@ workflows:
                   open(fp, "w", encoding="utf-8").write(src)
 
           assert total_hooks > 0, "Could not locate Xray config loader call in go-bridge/*.go"
-          print(f"GO-BRIDGE 5-MODE DPI AUTO-BYPASS PATCH COMPLETE (total_hooks={total_hooks})")
+          print(f"GO-BRIDGE 4-MODE DPI AUTO-BYPASS PATCH COMPLETE (total_hooks={total_hooks})")
 
           test_template = textwrap.dedent(r"""
             package __PKG_NAME__
@@ -1240,7 +1283,7 @@ workflows:
                     "streamSettings": {
                       "network": "ws",
                       "security": "tls",
-                      "tlsSettings": {"serverName": "vt.cloudvdt.site", "fingerprint": "chrome", "alpn": ["h2", "http/1.1"]},
+                      "tlsSettings": {"serverName": "vt.cloudvdt.site", "fingerprint": "chrome", "allowInsecure": true, "alpn": ["h2", "http/1.1"]},
                       "wsSettings": {"path": "/", "headers": {"Host": "vt.cloudvdt.site"}}
                     }
                   },
@@ -1257,13 +1300,16 @@ workflows:
               if strings.Contains(strings.ToLower(fixed), `"address":"localdns"`) {
                 t.Fatalf("localdns was not replaced: %s", fixed)
               }
+              if strings.Contains(fixed, `"allowInsecure"`) {
+                t.Fatalf("allowInsecure was not stripped: %s", fixed)
+              }
               pbCfg, err := serial.LoadJSONConfig(bytes.NewReader([]byte(fixed)))
               if err != nil || pbCfg == nil {
                 t.Fatalf("Xray serial.LoadJSONConfig rejected live sanitized config: %v", err)
               }
               t.Logf("LIVE PIPELINE PASS: %d outbounds, %d inbounds", len(pbCfg.Outbound), len(pbCfg.Inbound))
 
-              for _, st := range []string{"direct-tls", "frag-tlshello-tiny", "frag-tlshello-med", "frag-1-3", "sni-bughost"} {
+              for _, st := range []string{"direct-tls", "frag-tlshello-tiny", "frag-tlshello-med", "frag-1-3"} {
                 var cfg map[string]interface{}
                 if err := json.Unmarshal([]byte(sample), &cfg); err != nil {
                   t.Fatalf("unmarshal sample failed: %v", err)
@@ -1293,7 +1339,7 @@ workflows:
           gofmt -w ios_netfix.go ios_netfix_test.go
           go mod edit -go="${WANT_GO}"
           go mod tidy
-          echo "=== RUNNING GO + XRAY 5-MODE DPI SIMULATION TEST ==="
+          echo "=== RUNNING GO + XRAY 4-MODE DPI SIMULATION TEST ==="
           go test -v -run TestIOSNetFixVT0NAllStrategies .
           rm -f ios_netfix_test.go
 
@@ -1528,7 +1574,7 @@ workflows:
           test -d "$APP/webroot"
           test -f "$EXT/PacketTunnel"
 
-          python3 -c 'import os,sys; grp=os.environ["EFFECTIVE_APP_GROUP"].encode(); app_b=open(sys.argv[1],"rb").read(); ext_b=open(sys.argv[2],"rb").read(); assert b"MagicV2RaySceneDelegate" in app_b, "Missing MagicV2RaySceneDelegate"; assert grp in app_b, "Missing App Group in MagicV2Ray"; assert grp in ext_b, "Missing App Group in PacketTunnel"; assert b"group.com.custom.magicv2ray" not in ext_b, "Old App Group still in PacketTunnel"; assert b"203.113.131.1" in ext_b and b"vt0n-frag" in ext_b, "Missing VT 0N DPI Auto-Bypass in PacketTunnel"; print("BINARY CHECK PASS: UIScene + 5-Mode VT 0N DPI Bypass + App Group", grp.decode())' "$APP/MagicV2Ray" "$EXT/PacketTunnel"
+          python3 -c 'import os,sys; grp=os.environ["EFFECTIVE_APP_GROUP"].encode(); app_b=open(sys.argv[1],"rb").read(); ext_b=open(sys.argv[2],"rb").read(); assert b"MagicV2RaySceneDelegate" in app_b, "Missing MagicV2RaySceneDelegate"; assert grp in app_b, "Missing App Group in MagicV2Ray"; assert grp in ext_b, "Missing App Group in PacketTunnel"; assert b"group.com.custom.magicv2ray" not in ext_b, "Old App Group still in PacketTunnel"; assert b"203.113.131.1" in ext_b and b"vt0n-frag" in ext_b, "Missing VT 0N DPI Auto-Bypass in PacketTunnel"; print("BINARY CHECK PASS: UIScene + 4-Mode VT 0N DPI Bypass + App Group", grp.decode())' "$APP/MagicV2Ray" "$EXT/PacketTunnel"
 
           cat <<'PY' > /tmp/fix_bundle_layout.py
           import os, shutil
