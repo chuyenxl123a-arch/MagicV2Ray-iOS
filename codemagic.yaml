@@ -2227,10 +2227,10 @@ workflows:
                     isProbing = true
                     statusMessage = "Dang kiem thu 7 che do Anti-DPI tren mang hien tai..."
                     let json = profile.toJSON()
-                    DispatchQueue.global(qos: .userInitiated).async {{
+                    DispatchQueue.global(qos: .userInitiated).async {{ [weak self] in
                         let out = Vt0ncoreProbeModes(json)
                         let rep = out.data(using: .utf8).flatMap {{ try? JSONDecoder().decode(ProbeReportDTO.self, from: $0) }}
-                        DispatchQueue.main.async {{ [weak self] in
+                        DispatchQueue.main.async {{
                             guard let self = self else {{ return }}
                             self.isProbing = false
                             self.probeReport = rep
@@ -2249,14 +2249,14 @@ workflows:
 
                 func checkExitIP() {{
                     ipResultText = "Dang kiem tra IP qua tunnel..."
-                    DispatchQueue.global(qos: .userInitiated).async {{
+                    DispatchQueue.global(qos: .userInitiated).async {{ [weak self] in
                         let url = URL(string: "https://api.ipify.org")!
                         let start = Date()
                         var req = URLRequest(url: url, timeoutInterval: 8)
                         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-                        let task = URLSession.shared.dataTask(with: req) {{ data, _, err in
+                        let task = URLSession.shared.dataTask(with: req) {{ [weak self] data, _, err in
                             let ms = Int(Date().timeIntervalSince(start) * 1000)
-                            DispatchQueue.main.async {{ [weak self] in
+                            DispatchQueue.main.async {{
                                 if let err = err {{
                                     self?.ipResultText = "Khong co mang: \\(err.localizedDescription)"
                                 }} else if let data = data, let ip = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty {{
@@ -2575,8 +2575,8 @@ workflows:
                                     showAlert = true
                                 }) {
                                     Text("Luu cau hinh")
-                                        .frame(maxWidth: .infinity, alignment: .center)
                                         .bold()
+                                        .frame(maxWidth: .infinity, alignment: .center)
                                 }
                             }
                         }
