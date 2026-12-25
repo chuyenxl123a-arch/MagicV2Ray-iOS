@@ -185,19 +185,21 @@ workflows:
           gomobile bind -target=ios -iosversion=15.0 -trimpath \
             -ldflags="-s -w -buildid= -checklinkname=0" \
             -o ../ios/Frameworks/MagicCore.xcframework .
-      - name: Build Release App, Verify CFBundle & Export Anti-Tool-Bug IPAs
+      - name: Build Release App, Fix Resources Layout, Verify CFBundle & Export IPAs
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
           source /tmp/effective_ids.env
           cd work/MagicV2Ray-iOS/ios
+          rm -f /tmp/flatten_appresources
 
           export IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "Detected iOS SDK version: ${IOS_SDK_VER}"
 
-          # 1. Giu nguyen ban va WebViewController.swift, ghim Tun2SocksKit 5.16.0 va tat embed static framework
+          # 1. Va WebViewController.swift, ghim Tun2SocksKit 5.16.0, tat embed static framework
+          #    va doi ten thu muc cam ios/Resources -> ios/AppResources (sua triet de loi CFBundle Code=13 & codesign)
           cat <<'PY' > /tmp/patch_project.py
-          import re
+          import os, re, shutil
 
           wvc_path = "MagicV2Ray/WebViewController.swift"
           wvc = open(wvc_path, "r", encoding="utf-8").read()
@@ -213,6 +215,46 @@ workflows:
               r"\1        embed: false\n",
               proj,
           )
+
+          if os.path.isdir("Resources"):
+              res_files = []
+              for r, _, files in os.walk("Resources"):
+                  for fn in files:
+                      res_files.append(os.path.relpath(os.path.join(r, fn), "Resources"))
+              print("Detected forbidden top-level iOS folder ios/Resources -> files:", res_files)
+
+              ref_files = []
+              for search_root in (".", "../go-bridge", "../webroot"):
+                  if not os.path.isdir(search_root):
+                      continue
+                  for r, dirs, files in os.walk(search_root):
+                      dirs[:] = [d for d in dirs if d not in ("build", "Frameworks", "MagicV2Ray.xcodeproj", ".git")]
+                      for fn in files:
+                          if fn.endswith((".swift", ".m", ".h", ".go", ".js")):
+                              fp = os.path.join(r, fn)
+                              txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
+                              if '"Resources"' in txt or "'Resources'" in txt or "/Resources" in txt:
+                                  ref_files.append(fp)
+
+              if os.path.exists("AppResources"):
+                  shutil.rmtree("AppResources")
+              shutil.move("Resources", "AppResources")
+              proj = re.sub(r"(?<![A-Za-z0-9_])Resources(?![A-Za-z0-9_])", "AppResources", proj)
+
+              if ref_files:
+                  print("Syncing explicit Resources path references -> AppResources in:", ref_files)
+                  for fp in ref_files:
+                      txt = open(fp, "r", encoding="utf-8").read()
+                      txt = (
+                          txt.replace('"Resources"', '"AppResources"')
+                          .replace("'Resources'", "'AppResources'")
+                          .replace("/Resources", "/AppResources")
+                      )
+                      open(fp, "w", encoding="utf-8").write(txt)
+              else:
+                  print("No code references to 'Resources' subfolder -> will flatten files into app bundle root.")
+                  open("/tmp/flatten_appresources", "w", encoding="utf-8").write("1\n")
+
           open(proj_path, "w", encoding="utf-8").write(proj)
           PY
           python3 /tmp/patch_project.py
@@ -249,7 +291,7 @@ workflows:
           PY
           python3 /tmp/prep_source_plists.py
 
-          # 3. Bien dich Release arm64 bang xcodebuild build (tranh loi Archive Missing Bundle Identifier status 70)
+          # 3. Bien dich Release arm64 chuan iphoneos
           xcodebuild \
             -project MagicV2Ray.xcodeproj \
             -scheme MagicV2Ray \
@@ -266,7 +308,7 @@ workflows:
           SRC_APP="build/DerivedData/Build/Products/Release-iphoneos/MagicV2Ray.app"
           test -d "$SRC_APP"
 
-          # 4. Chuan hoa Payload/MagicV2Ray.app (giu 100% webroot, MagicCore da link cung va PacketTunnel.appex)
+          # 4. Chuan hoa Payload/MagicV2Ray.app (giu 100% webroot, tai nguyen, MagicCore da link cung va PacketTunnel.appex)
           rm -rf build/Payload build/*.ipa
           mkdir -p build/Payload
           cp -R "$SRC_APP" build/Payload/MagicV2Ray.app
@@ -276,6 +318,36 @@ workflows:
           test -f "$APP/MagicV2Ray"
           test -d "$APP/webroot"
           test -f "$EXT/PacketTunnel"
+
+          # Chuyen tep tai nguyen ra goc goi (neu khong dung subfolder) va dam bao khong bao gio con thu muc cam Resources/
+          cat <<'PY' > /tmp/fix_bundle_layout.py
+          import os, shutil
+
+          app = "build/Payload/MagicV2Ray.app"
+          reserved = {"Info.plist", "PkgInfo", "MagicV2Ray", "webroot", "PlugIns", "Frameworks", "Assets.car"}
+
+          def flatten_dir(src_dir):
+              if not os.path.isdir(src_dir):
+                  return
+              for item in os.listdir(src_dir):
+                  if item in (".gitkeep", ".DS_Store"):
+                      continue
+                  src = os.path.join(src_dir, item)
+                  dst = os.path.join(app, item)
+                  if item in reserved or os.path.exists(dst):
+                      continue
+                  shutil.move(src, dst)
+                  print(f"Moved resource to bundle root: {item}")
+              shutil.rmtree(src_dir)
+
+          if os.path.exists("/tmp/flatten_appresources") and os.path.isdir(os.path.join(app, "AppResources")):
+              flatten_dir(os.path.join(app, "AppResources"))
+
+          for bad in (os.path.join(app, "Resources"), os.path.join(app, "PlugIns/PacketTunnel.appex/Resources")):
+              if os.path.isdir(bad):
+                  flatten_dir(bad)
+          PY
+          python3 /tmp/fix_bundle_layout.py
 
           for FW_DIR in "$APP/Frameworks" "$EXT/Frameworks"; do
             if [ -d "$FW_DIR" ]; then
@@ -371,6 +443,8 @@ workflows:
           find build/Payload -type d -exec chmod 755 {} +
           find build/Payload -type f -exec chmod 644 {} +
           chmod 755 "$APP/MagicV2Ray" "$EXT/PacketTunnel"
+          echo "=== Final MagicV2Ray.app contents ==="
+          ls -la "$APP"
 
           # 6. Xuat ban 1: XML1 khong chu ky (du phong khi cong cu ky web/zsign bi loi binary1)
           (cd build && ditto -c -k --norsrc --keepParent Payload MagicV2Ray-v8-iOS-Ready-XML-Unsigned.ipa)
@@ -500,6 +574,7 @@ workflows:
           with zipfile.ZipFile(ipa, "r") as zf:
               names = zf.namelist()
               assert not any("\\" in n for n in names), f"Backslash found in {ipa}"
+              assert not any(n.startswith("Payload/MagicV2Ray.app/Resources/") for n in names), f"Forbidden Resources/ folder found in {ipa}"
               s = set(names)
               for req in [
                   "Payload/MagicV2Ray.app/Info.plist",
@@ -568,7 +643,8 @@ workflows:
             fi
           done
           rm -rf /tmp/ios_sim /tmp/sim_check.swift /tmp/audit_zip.py /tmp/patch_project.py \
-            /tmp/prep_source_plists.py /tmp/rewrite_plists.py /tmp/build_udid_entitlements.py /tmp/inspect_profile.py
+            /tmp/prep_source_plists.py /tmp/rewrite_plists.py /tmp/build_udid_entitlements.py \
+            /tmp/inspect_profile.py /tmp/fix_bundle_layout.py /tmp/flatten_appresources
           ls -lh *.ipa
     artifacts:
       - work/MagicV2Ray-iOS/ios/build/*.ipa
