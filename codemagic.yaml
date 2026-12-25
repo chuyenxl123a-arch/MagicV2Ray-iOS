@@ -152,9 +152,9 @@ workflows:
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
           cd work/MagicV2Ray-iOS
-          WANT_GO=$(sed -n 's/^go \([0-9.]*\).*/\1/p' core/xray-core/go.mod | head -n 1)
+          WANT_GO=$(awk '/^go [0-9.]+/ {print $2; exit}' core/xray-core/go.mod)
           if [ -z "$WANT_GO" ]; then WANT_GO="1.24"; fi
-          LOWEST=$(printf '%s\n1.24\n' "$WANT_GO" | sort -V | head -n 1)
+          LOWEST=$(printf '%s\n1.24\n' "$WANT_GO" | sort -V | awk 'NR==1 {print}')
           if [ "$LOWEST" = "$WANT_GO" ] && [ "$WANT_GO" != "1.24" ]; then
             WANT_GO="1.24"
           fi
@@ -399,7 +399,7 @@ workflows:
           SRC_APP="build/DerivedData/Build/Products/Release-iphoneos/MagicV2Ray.app"
           test -d "$SRC_APP"
 
-          # 4. Chuan hoa Payload/MagicV2Ray.app (giu 100% webroot, tai nguyen, MagicCore da link cung va PacketTunnel.appex)
+          # 4. Chuan hoa Payload/MagicV2Ray.app (giu 100% webroot, AppResources, MagicCore va PacketTunnel.appex)
           rm -rf build/Payload build/*.ipa
           mkdir -p build/Payload
           cp -R "$SRC_APP" build/Payload/MagicV2Ray.app
@@ -410,9 +410,8 @@ workflows:
           test -d "$APP/webroot"
           test -f "$EXT/PacketTunnel"
 
-          # Xac nhan lop MagicV2RaySceneDelegate da duoc bien dich va gan vao tep chay MagicV2Ray
-          strings "$APP/MagicV2Ray" | grep -q "MagicV2RaySceneDelegate"
-          echo "BINARY SYMBOL CHECK PASS: MagicV2RaySceneDelegate found in MagicV2Ray executable"
+          # Kiem tra symbol MagicV2RaySceneDelegate bang Python (khong dung pipe tranh loi SIGPIPE status 141)
+          python3 -c 'import sys; data=open(sys.argv[1], "rb").read(); assert b"MagicV2RaySceneDelegate" in data, "Missing MagicV2RaySceneDelegate symbol"; print("BINARY SYMBOL CHECK PASS: MagicV2RaySceneDelegate found in MagicV2Ray executable")' "$APP/MagicV2Ray"
 
           cat <<'PY' > /tmp/fix_bundle_layout.py
           import os, shutil
@@ -451,8 +450,8 @@ workflows:
                 if [ -f "$FW/$FW_NAME" ]; then
                   FILE_TYPE=$(file -b "$FW/$FW_NAME")
                   echo "Embedded framework $FW_NAME -> $FILE_TYPE"
-                  if ! echo "$FILE_TYPE" | grep -qi "dynamically linked shared library"; then
-                    if ! otool -L "$APP/MagicV2Ray" "$EXT/PacketTunnel" | grep -q "${FW_NAME}.framework"; then
+                  if ! printf '%s\n' "$FILE_TYPE" | grep -i "dynamically linked shared library" >/dev/null; then
+                    if ! otool -L "$APP/MagicV2Ray" "$EXT/PacketTunnel" | grep "${FW_NAME}.framework" >/dev/null; then
                       echo "Removing static framework copy: $FW"
                       rm -rf "$FW"
                     fi
@@ -579,7 +578,7 @@ workflows:
 
           codesign -dv "$APP" 2>&1 | tee /tmp/cs_app.txt
           codesign -dv "$EXT" 2>&1 | tee /tmp/cs_ext.txt
-          if grep -q "Info.plist=not bound" /tmp/cs_app.txt /tmp/cs_ext.txt; then
+          if grep "Info.plist=not bound" /tmp/cs_app.txt /tmp/cs_ext.txt >/dev/null 2>&1; then
             echo "ERROR: Info.plist is not bound in codesign output!"
             exit 1
           fi
@@ -654,9 +653,9 @@ workflows:
             # shellcheck disable=SC2086
             security list-keychains -d user -s "$KEYCHAIN" $EXISTING_KC
 
-            SIGN_SHA1=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/^[[:space:]]*[0-9]+\)/ {print $2; exit}')
+            SIGN_SHA1=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '!f && /^[[:space:]]*[0-9]+\)/ {print $2; f=1}')
             if [ -z "$SIGN_SHA1" ]; then
-              SIGN_SHA1=$(security find-identity -p codesigning "$KEYCHAIN" | awk '/^[[:space:]]*[0-9]+\)/ {print $2; exit}')
+              SIGN_SHA1=$(security find-identity -p codesigning "$KEYCHAIN" | awk '!f && /^[[:space:]]*[0-9]+\)/ {print $2; f=1}')
             fi
             test -n "$SIGN_SHA1"
 
@@ -692,6 +691,8 @@ workflows:
               ]:
                   assert req in s, f"Missing exact entry {req} in {ipa}"
               assert any(n.startswith("Payload/MagicV2Ray.app/webroot/") for n in names), f"Missing webroot in {ipa}"
+              assert any(n.endswith("/geoip.dat") for n in names), f"Missing geoip.dat in {ipa}"
+              assert any(n.endswith("/geosite.dat") for n in names), f"Missing geosite.dat in {ipa}"
           print(f"ZIP AUDIT PASS: {ipa}")
           PY
 
