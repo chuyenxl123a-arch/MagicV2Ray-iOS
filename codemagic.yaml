@@ -9,7 +9,7 @@ workflows:
         - udid_cert
       vars:
         BUNDLE_ID: "com.custom.magicv2ray"
-        APP_GROUP_ID: "group.com.custom.magicv2ray"
+        APP_GROUP_ID: "group.3aa1c7a12c20bcf7.5"
     cache:
       cache_paths:
         - $HOME/go/pkg/mod
@@ -28,7 +28,7 @@ workflows:
           import os, plistlib, sys
 
           default_bid = os.environ.get("BUNDLE_ID", "com.custom.magicv2ray").strip()
-          default_grp = os.environ.get("APP_GROUP_ID", "group.com.custom.magicv2ray").strip()
+          default_grp = os.environ.get("APP_GROUP_ID", "group.3aa1c7a12c20bcf7.5").strip()
 
           with open("/tmp/main_prov.plist", "rb") as f:
               main_prov = plistlib.load(f)
@@ -70,7 +70,7 @@ workflows:
               if not eff_ext_bid.startswith(f"{eff_bid}."):
                   print(
                       f"ERROR: Ho so .mobileprovision la App ID co dinh ({main_pat}), khong phai Wildcard (*). "
-                      "Can nap them bien UDID_EXT_PROVISION_BASE64 cho PacketTunnel hoac dung chung chi Wildcard.",
+                      "De ky ESign hay de trong nhom udid_cert de xuat ban Ready-AdHoc.ipa da khop App Group.",
                       file=sys.stderr,
                   )
                   sys.exit(1)
@@ -109,7 +109,7 @@ workflows:
             security cms -D -i /tmp/ext.mobileprovision > /tmp/ext_prov.plist
             python3 /tmp/inspect_profile.py
           else
-            echo "=== MODE: DUAL VERIFIED IPA (Chua nap udid_cert -> xuat 2 ban IPA chong loi cong cu ky) ==="
+            echo "=== MODE: DUAL VERIFIED IPA FOR ESIGN (App Group=${APP_GROUP_ID}) ==="
             printf 'export SIGN_MODE="dual_ready"\n' > /tmp/effective_ids.env
             printf 'export EFFECTIVE_BUNDLE_ID="%s"\n' "${BUNDLE_ID}" >> /tmp/effective_ids.env
             printf 'export EFFECTIVE_EXT_BUNDLE_ID="%s.tunnel"\n' "${BUNDLE_ID}" >> /tmp/effective_ids.env
@@ -121,24 +121,59 @@ workflows:
           set -euo pipefail
           source /tmp/effective_ids.env
           cd work/MagicV2Ray-iOS
-          if [ "$EFFECTIVE_BUNDLE_ID" != "com.custom.magicv2ray" ]; then
-            sed -i '' "s/com\.custom\.magicv2ray/${EFFECTIVE_BUNDLE_ID}/g" \
-              ios/project.yml \
-              ios/MagicV2Ray/WebViewController.swift \
-              ios/PacketTunnel/PacketTunnelProvider.swift
-          fi
-          if [ "$EFFECTIVE_EXT_BUNDLE_ID" != "${EFFECTIVE_BUNDLE_ID}.tunnel" ]; then
-            sed -i '' "s/${EFFECTIVE_BUNDLE_ID}\.tunnel/${EFFECTIVE_EXT_BUNDLE_ID}/g" \
-              ios/project.yml \
-              ios/MagicV2Ray/WebViewController.swift
-          fi
-          if [ "$EFFECTIVE_APP_GROUP" != "group.com.custom.magicv2ray" ]; then
-            sed -i '' "s/group\.com\.custom\.magicv2ray/${EFFECTIVE_APP_GROUP}/g" \
-              ios/MagicV2Ray/MagicV2Ray.entitlements \
-              ios/PacketTunnel/PacketTunnel.entitlements \
-              ios/MagicV2Ray/WebViewController.swift \
-              ios/PacketTunnel/PacketTunnelProvider.swift
-          fi
+
+          cat <<'PY' > /tmp/apply_ids.py
+          import os
+
+          eff_bid = os.environ["EFFECTIVE_BUNDLE_ID"]
+          eff_ext = os.environ["EFFECTIVE_EXT_BUNDLE_ID"]
+          eff_grp = os.environ["EFFECTIVE_APP_GROUP"]
+
+          exts = (".swift", ".entitlements", ".yml", ".yaml", ".plist", ".go", ".js", ".m", ".h", ".json")
+          changed = []
+
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", "build", "core", "Frameworks", "MagicV2Ray.xcodeproj")]
+              for fn in files:
+                  if not fn.endswith(exts):
+                      continue
+                  fp = os.path.join(root, fn)
+                  try:
+                      raw = open(fp, "r", encoding="utf-8").read()
+                  except Exception:
+                      continue
+                  new = raw
+                  # Thay App Group truoc de tranh bi thay nham tien to Bundle ID
+                  if eff_grp != "group.com.custom.magicv2ray":
+                      new = new.replace("group.com.custom.magicv2ray", eff_grp)
+                  if eff_ext != "com.custom.magicv2ray.tunnel":
+                      new = new.replace("com.custom.magicv2ray.tunnel", eff_ext)
+                  if eff_bid != "com.custom.magicv2ray":
+                      new = new.replace("com.custom.magicv2ray", eff_bid)
+                  if new != raw:
+                      open(fp, "w", encoding="utf-8").write(new)
+                      changed.append(fp)
+
+          print(f"Applied EFFECTIVE_BUNDLE_ID={eff_bid}")
+          print(f"Applied EFFECTIVE_EXT_BUNDLE_ID={eff_ext}")
+          print(f"Applied EFFECTIVE_APP_GROUP={eff_grp}")
+          print("Patched files:", changed)
+
+          if eff_grp != "group.com.custom.magicv2ray":
+              for check_fp in (
+                  "ios/MagicV2Ray/MagicV2Ray.entitlements",
+                  "ios/PacketTunnel/PacketTunnel.entitlements",
+                  "ios/MagicV2Ray/WebViewController.swift",
+                  "ios/PacketTunnel/PacketTunnelProvider.swift",
+              ):
+                  if os.path.isfile(check_fp):
+                      txt = open(check_fp, "r", encoding="utf-8").read()
+                      assert "group.com.custom.magicv2ray" not in txt, f"Leftover old App Group in {check_fp}"
+                      assert eff_grp in txt, f"New App Group {eff_grp} missing in {check_fp}"
+              print("APP GROUP SYNC CHECK PASS 100%!")
+          PY
+          python3 /tmp/apply_ids.py
+          rm -f /tmp/apply_ids.py
       - name: Clone custom Xray-core (huskydg/xhuskydg)
         script: |
           set -euo pipefail
@@ -206,7 +241,6 @@ workflows:
           wvc = re.sub(r"loadOrCreateVPNManager\s*\{\s*_\s+in\s*\}", "loadOrCreateVPNManager { _, _ in }", wvc)
           open(wvc_path, "w", encoding="utf-8").write(wvc)
 
-          # Bo sung SceneDelegate.swift de dap ung bat buoc UIScene lifecycle tren iOS 27
           app_del_path = "MagicV2Ray/AppDelegate.swift"
           app_del_src = open(app_del_path, "r", encoding="utf-8").read()
           m_cls = re.search(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^{]*UIApplicationDelegate", app_del_src)
@@ -410,8 +444,8 @@ workflows:
           test -d "$APP/webroot"
           test -f "$EXT/PacketTunnel"
 
-          # Kiem tra symbol MagicV2RaySceneDelegate bang Python (khong dung pipe tranh loi SIGPIPE status 141)
-          python3 -c 'import sys; data=open(sys.argv[1], "rb").read(); assert b"MagicV2RaySceneDelegate" in data, "Missing MagicV2RaySceneDelegate symbol"; print("BINARY SYMBOL CHECK PASS: MagicV2RaySceneDelegate found in MagicV2Ray executable")' "$APP/MagicV2Ray"
+          # Xac nhan symbol UIScene va App Group moi da duoc bien dich vao ca 2 tep nhi phan
+          python3 -c 'import os,sys; grp=os.environ["EFFECTIVE_APP_GROUP"].encode(); app_b=open(sys.argv[1],"rb").read(); ext_b=open(sys.argv[2],"rb").read(); assert b"MagicV2RaySceneDelegate" in app_b, "Missing MagicV2RaySceneDelegate"; assert grp in app_b, "Missing App Group in MagicV2Ray"; assert grp in ext_b, "Missing App Group in PacketTunnel"; assert b"group.com.custom.magicv2ray" not in ext_b, "Old App Group still in PacketTunnel"; print("BINARY CHECK PASS: MagicV2RaySceneDelegate + App Group", grp.decode())' "$APP/MagicV2Ray" "$EXT/PacketTunnel"
 
           cat <<'PY' > /tmp/fix_bundle_layout.py
           import os, shutil
@@ -555,7 +589,7 @@ workflows:
           # 6. Xuat ban 1: XML1 khong chu ky (du phong khi cong cu ky web/zsign bi loi binary1)
           (cd build && ditto -c -k --norsrc --keepParent Payload MagicV2Ray-v8-iOS-Ready-XML-Unsigned.ipa)
 
-          # 7. Chuyen sang Apple binary1, ky Ad-Hoc kem entitlements va xuat ban 2
+          # 7. Chuyen sang Apple binary1, ky Ad-Hoc kem entitlements da khop App Group va xuat ban 2
           plutil -convert binary1 "$APP/Info.plist" "$EXT/Info.plist"
           plutil -lint "$APP/Info.plist" "$EXT/Info.plist"
 
@@ -585,7 +619,7 @@ workflows:
 
           (cd build && ditto -c -k --norsrc --keepParent Payload MagicV2Ray-v8-iOS-Ready-AdHoc.ipa)
 
-          # 8. Chuan bi script tao entitlements cho che do ky UDID goc bang Apple codesign
+          # 8. Chuan bi script tao entitlements cho che do ky UDID goc bang Apple codesign (neu dung udid_cert)
           cat <<'PY' > /tmp/build_udid_entitlements.py
           import os, plistlib
 
