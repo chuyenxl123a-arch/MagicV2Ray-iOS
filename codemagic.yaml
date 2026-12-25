@@ -85,7 +85,7 @@ workflows:
           gomobile bind -target=ios -iosversion=15.0 -trimpath \
             -ldflags="-s -w -buildid= -checklinkname=0" \
             -o ../ios/Frameworks/MagicCore.xcframework .
-      - name: Generate Xcode project, fix Bundle ID and build verified IPA
+      - name: Archive, Ad-Hoc Sign, Simulate CFBundle and Export IPA
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
@@ -94,12 +94,9 @@ workflows:
           export IOS_SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "Detected iOS SDK version: ${IOS_SDK_VER}"
 
-          # 1. Giu nguyen ban va WebViewController.swift, ghim Tun2SocksKit 5.16.0, tat embed static framework
-          #    va chuan hoa Info.plist nguon truoc khi xcodegen/xcodebuild
+          # 1. Va WebViewController.swift, ghim Tun2SocksKit 5.16.0 va tat embed static framework
           python3 - <<'PY'
-          import os, re, plistlib
-
-          bundle_id = os.environ.get("BUNDLE_ID", "com.custom.magicv2ray").strip()
+          import os, re
 
           wvc_path = "MagicV2Ray/WebViewController.swift"
           wvc = open(wvc_path, "r", encoding="utf-8").read()
@@ -116,9 +113,19 @@ workflows:
               proj,
           )
           open(proj_path, "w", encoding="utf-8").write(proj)
+          PY
 
-          def prep_source_plist(path, bid, exe, pkg_type, display_name):
-              if not os.path.exists(path):
+          # 2. Sinh du an Xcode, dam bao Info.plist nguon co CFBundleIdentifier truoc khi archive
+          rm -rf MagicV2Ray.xcodeproj build/DerivedData/SourcePackages build/MagicV2Ray.xcarchive
+          xcodegen generate
+
+          python3 - <<'PY'
+          import os, plistlib
+
+          bundle_id = os.environ.get("BUNDLE_ID", "com.custom.magicv2ray").strip()
+
+          def ensure_source_plist(path, bid, exe, pkg_type, display_name):
+              if not os.path.isfile(path):
                   return
               with open(path, "rb") as f:
                   data = plistlib.load(f)
@@ -128,37 +135,51 @@ workflows:
               data["CFBundleDisplayName"] = data.get("CFBundleDisplayName") or display_name
               data["CFBundlePackageType"] = pkg_type
               data["CFBundleInfoDictionaryVersion"] = "6.0"
+              data.setdefault("CFBundleDevelopmentRegion", "en")
               data.setdefault("CFBundleShortVersionString", "8.0")
               data.setdefault("CFBundleVersion", "8")
               with open(path, "wb") as f:
                   plistlib.dump(data, f, fmt=plistlib.FMT_XML)
 
-          prep_source_plist("MagicV2Ray/Info.plist", bundle_id, "MagicV2Ray", "APPL", "Magic V2Ray")
-          prep_source_plist("PacketTunnel/Info.plist", f"{bundle_id}.tunnel", "PacketTunnel", "XPC!", "PacketTunnel")
+          ensure_source_plist("MagicV2Ray/Info.plist", bundle_id, "MagicV2Ray", "APPL", "Magic V2Ray")
+          ensure_source_plist("PacketTunnel/Info.plist", f"{bundle_id}.tunnel", "PacketTunnel", "XPC!", "PacketTunnel")
           PY
 
-          # 2. Sinh du an Xcode va bien dich Release chuan iphoneos arm64
-          rm -rf MagicV2Ray.xcodeproj build/DerivedData/SourcePackages
-          xcodegen generate
-          xcodebuild \
+          # 3. Bien dich theo quy trinh Release Archive chuan cua Apple
+          xcodebuild archive \
             -project MagicV2Ray.xcodeproj \
             -scheme MagicV2Ray \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
+            -archivePath build/MagicV2Ray.xcarchive \
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=NO \
-            build
+            AD_HOC_CODE_SIGNING_ALLOWED=NO
 
-          # 3. Dong goi Payload/MagicV2Ray.app va loai bo static framework / tep rac
-          rm -rf build/Payload build/MagicV2Ray-v8-iOS-Fixed-Unsigned.ipa
+          SRC_APP="build/MagicV2Ray.xcarchive/Products/Applications/MagicV2Ray.app"
+          if [ ! -d "$SRC_APP" ]; then
+            SRC_APP=$(find build/MagicV2Ray.xcarchive -maxdepth 4 -name "MagicV2Ray.app" -type d | head -n 1 || true)
+          fi
+          if [ -z "$SRC_APP" ] || [ ! -d "$SRC_APP" ]; then
+            echo "ERROR: MagicV2Ray.app not found inside xcarchive"
+            find build/MagicV2Ray.xcarchive -maxdepth 4
+            exit 1
+          fi
+          echo "Using archived app: $SRC_APP"
+
+          # 4. Chuan hoa Payload/MagicV2Ray.app, giu nguyen webroot va PacketTunnel, go static framework thua
+          rm -rf build/Payload build/MagicV2Ray-v8-iOS-Archive-AdHoc.ipa
           mkdir -p build/Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/MagicV2Ray.app build/Payload/
+          cp -R "$SRC_APP" build/Payload/MagicV2Ray.app
           APP="build/Payload/MagicV2Ray.app"
           EXT="$APP/PlugIns/PacketTunnel.appex"
+
+          test -f "$APP/MagicV2Ray"
+          test -d "$APP/webroot"
+          test -f "$EXT/PacketTunnel"
 
           for FW_DIR in "$APP/Frameworks" "$EXT/Frameworks"; do
             if [ -d "$FW_DIR" ]; then
@@ -182,7 +203,7 @@ workflows:
 
           find "$APP" \( -name "_CodeSignature" -o -name "embedded.mobileprovision" -o -name ".DS_Store" \) -prune -exec rm -rf {} +
 
-          # 4. Tao lai tep thuong Info.plist chuan ten hoa/thuong va dinh dang XML1 tuong thich moi trinh ky UDID
+          # 5. Chuan hoa Info.plist va chuyen sang dinh dang Apple binary1 bang plutil
           python3 - <<'PY'
           import os, plistlib
 
@@ -226,6 +247,7 @@ workflows:
               data["CFBundleDisplayName"] = data.get("CFBundleDisplayName") or display_name
               data["CFBundlePackageType"] = pkg_type
               data["CFBundleInfoDictionaryVersion"] = "6.0"
+              data["CFBundleDevelopmentRegion"] = data.get("CFBundleDevelopmentRegion") or "en"
               data["CFBundleShortVersionString"] = "8.0"
               data["CFBundleVersion"] = "8"
               data["MinimumOSVersion"] = "15.0"
@@ -241,63 +263,108 @@ workflows:
               out_path = os.path.join(bundle_dir, "Info.plist")
               with open(out_path, "wb") as f:
                   plistlib.dump(data, f, fmt=plistlib.FMT_XML, sort_keys=True)
-              print(f"Wrote clean XML1 Info.plist -> {out_path} (CFBundleIdentifier={data['CFBundleIdentifier']})")
 
           rewrite_clean_plist("build/Payload/MagicV2Ray.app", bundle_id, "MagicV2Ray", "APPL", "Magic V2Ray", True)
           rewrite_clean_plist("build/Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex", f"{bundle_id}.tunnel", "PacketTunnel", "XPC!", "PacketTunnel", False)
           PY
 
-          # Chuan hoa quyen file va xoa xattr macOS de _installd tren iOS doc duoc Info.plist
+          plutil -convert binary1 "$APP/Info.plist"
+          plutil -convert binary1 "$EXT/Info.plist"
           plutil -lint "$APP/Info.plist" "$EXT/Info.plist"
+
+          # 6. Chuan hoa quyen tep va ky Ad-Hoc kem dung entitlements goc (VPN + App Groups)
           xattr -cr build/Payload
           find build/Payload -type d -exec chmod 755 {} +
           find build/Payload -type f -exec chmod 644 {} +
           chmod 755 "$APP/MagicV2Ray" "$EXT/PacketTunnel"
 
-          # 5. Nen IPA va kiem dinh phan biet hoa/thuong TRUC TIEP ben trong file ZIP
+          if [ -d "$APP/Frameworks" ]; then
+            for FW in "$APP/Frameworks"/*.framework "$APP/Frameworks"/*.dylib; do
+              [ -e "$FW" ] || continue
+              codesign --force --sign - "$FW"
+            done
+          fi
+          if [ -f "PacketTunnel/PacketTunnel.entitlements" ]; then
+            plutil -lint "PacketTunnel/PacketTunnel.entitlements"
+            codesign --force --sign - --entitlements "PacketTunnel/PacketTunnel.entitlements" "$EXT"
+          else
+            codesign --force --sign - "$EXT"
+          fi
+          if [ -f "MagicV2Ray/MagicV2Ray.entitlements" ]; then
+            plutil -lint "MagicV2Ray/MagicV2Ray.entitlements"
+            codesign --force --sign - --entitlements "MagicV2Ray/MagicV2Ray.entitlements" "$APP"
+          else
+            codesign --force --sign - "$APP"
+          fi
+
+          # 7. Nen IPA bang ditto chuan Apple (khong __MACOSX, tuong thich SZExtractor tren iOS)
           cd build
-          zip -qryX MagicV2Ray-v8-iOS-Fixed-Unsigned.ipa Payload
+          ditto -c -k --norsrc --keepParent Payload MagicV2Ray-v8-iOS-Archive-AdHoc.ipa
 
-          python3 - <<'PY'
-          import os, plistlib, stat, zipfile
+          # 8. MO PHONG DOC BUNDLE BANG APPLE FOUNDATION (CFBundle) + KIEM DINH CHU KY TRUC TIEP TU IPA
+          rm -rf /tmp/ios_sim /tmp/sim_check.swift
+          mkdir -p /tmp/ios_sim
+          ditto -x -k MagicV2Ray-v8-iOS-Archive-AdHoc.ipa /tmp/ios_sim
 
-          bundle_id = os.environ.get("BUNDLE_ID", "com.custom.magicv2ray").strip()
-          ipa_path = "MagicV2Ray-v8-iOS-Fixed-Unsigned.ipa"
+          cat <<'SWIFT' > /tmp/sim_check.swift
+          import Darwin
+          import Foundation
 
-          with zipfile.ZipFile(ipa_path, "r") as zf:
-              names = set(zf.namelist())
-              required = [
-                  "Payload/MagicV2Ray.app/Info.plist",
-                  "Payload/MagicV2Ray.app/MagicV2Ray",
-                  "Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex/Info.plist",
-                  "Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex/PacketTunnel",
-              ]
-              for req in required:
-                  assert req in names, f"MISSING EXACT CASE ENTRY IN IPA: {req}"
-                  zinfo = zf.getinfo(req)
-                  mode = zinfo.external_attr >> 16
-                  assert not stat.S_ISLNK(mode), f"MUST NOT BE SYMLINK: {req}"
+          let expectedAppID = ProcessInfo.processInfo.environment["BUNDLE_ID"] ?? "com.custom.magicv2ray"
+          let expectedExtID = expectedAppID + ".tunnel"
 
-              webroot_files = [n for n in names if n.startswith("Payload/MagicV2Ray.app/webroot/")]
-              assert len(webroot_files) > 0, "Missing webroot UI directory inside IPA"
+          func verifyBundle(at path: String, expectedID: String, expectedExe: String) {
+              let url = URL(fileURLWithPath: path)
+              let plistURL = url.appendingPathComponent("Info.plist")
+              guard FileManager.default.fileExists(atPath: plistURL.path) else {
+                  fputs("SIM FAIL: Info.plist missing at \(plistURL.path)\n", stderr)
+                  exit(1)
+              }
+              do {
+                  let data = try Data(contentsOf: plistURL)
+                  guard let dict = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+                      fputs("SIM FAIL: Info.plist is not a dictionary at \(plistURL.path)\n", stderr)
+                      exit(1)
+                  }
+                  guard let plistID = dict["CFBundleIdentifier"] as? String, plistID == expectedID else {
+                      fputs("SIM FAIL: Info.plist CFBundleIdentifier=\(String(describing: dict["CFBundleIdentifier"])) != \(expectedID)\n", stderr)
+                      exit(1)
+                  }
+              } catch {
+                  fputs("SIM FAIL: Cannot parse Info.plist at \(plistURL.path): \(error)\n", stderr)
+                  exit(1)
+              }
+              guard let bundle = Bundle(url: url), let bid = bundle.bundleIdentifier, bid == expectedID else {
+                  fputs("SIM FAIL: Apple Foundation.Bundle returned bundleIdentifier=\(String(describing: Bundle(url: url)?.bundleIdentifier))\n", stderr)
+                  exit(1)
+              }
+              guard let exeURL = bundle.executableURL,
+                    exeURL.lastPathComponent == expectedExe,
+                    FileManager.default.isExecutableFile(atPath: exeURL.path) else {
+                  fputs("SIM FAIL: Missing or non-executable binary in \(path)\n", stderr)
+                  exit(1)
+              }
+              print("IOS CFBUNDLE SIMULATION PASS: \(path) -> CFBundleIdentifier=\(bid), Executable=\(exeURL.lastPathComponent)")
+          }
 
-              for forbidden in ("_CodeSignature/", "embedded.mobileprovision", "__MACOSX/"):
-                  bad = [n for n in names if forbidden in n]
-                  assert not bad, f"Forbidden leftover entries found: {bad[:5]}"
+          let appPath = "/tmp/ios_sim/Payload/MagicV2Ray.app"
+          let extPath = appPath + "/PlugIns/PacketTunnel.appex"
+          verifyBundle(at: appPath, expectedID: expectedAppID, expectedExe: "MagicV2Ray")
+          verifyBundle(at: extPath, expectedID: expectedExtID, expectedExe: "PacketTunnel")
 
-              app_plist = plistlib.loads(zf.read("Payload/MagicV2Ray.app/Info.plist"))
-              ext_plist = plistlib.loads(zf.read("Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex/Info.plist"))
+          let webrootItems = (try? FileManager.default.contentsOfDirectory(atPath: appPath + "/webroot")) ?? []
+          guard !webrootItems.isEmpty else {
+              fputs("SIM FAIL: webroot directory is empty or missing\n", stderr)
+              exit(1)
+          }
+          print("FULL IPA SIMULATION PASSED 100%! webroot entries: \(webrootItems.count)")
+          SWIFT
 
-              assert app_plist.get("CFBundleIdentifier") == bundle_id, f"Wrong App Bundle ID: {app_plist.get('CFBundleIdentifier')}"
-              assert ext_plist.get("CFBundleIdentifier") == f"{bundle_id}.tunnel", f"Wrong Ext Bundle ID: {ext_plist.get('CFBundleIdentifier')}"
-              assert "$" not in str(app_plist) and "$" not in str(ext_plist), "Unexpanded Xcode variable left in Info.plist"
-
-              print("STRICT CASE-SENSITIVE ZIP AUDIT PASSED 100%!")
-              print("webroot files count:", len(webroot_files))
-              print("App CFBundleIdentifier:", app_plist["CFBundleIdentifier"])
-              print("Ext CFBundleIdentifier:", ext_plist["CFBundleIdentifier"])
-          PY
-
-          ls -lh MagicV2Ray-v8-iOS-Fixed-Unsigned.ipa
+          swift /tmp/sim_check.swift
+          codesign --verify --deep --strict --verbose=2 /tmp/ios_sim/Payload/MagicV2Ray.app
+          codesign -d --entitlements :- /tmp/ios_sim/Payload/MagicV2Ray.app 2>&1 || true
+          codesign -d --entitlements :- /tmp/ios_sim/Payload/MagicV2Ray.app/PlugIns/PacketTunnel.appex 2>&1 || true
+          rm -rf /tmp/ios_sim /tmp/sim_check.swift
+          ls -lh MagicV2Ray-v8-iOS-Archive-AdHoc.ipa
     artifacts:
-      - work/MagicV2Ray-iOS/ios/build/MagicV2Ray-v8-iOS-Fixed-Unsigned.ipa
+      - work/MagicV2Ray-iOS/ios/build/MagicV2Ray-v8-iOS-Archive-AdHoc.ipa
