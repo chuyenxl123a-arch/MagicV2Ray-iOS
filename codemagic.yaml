@@ -1,6 +1,6 @@
 workflows:
   vt0n-shield-ios-ipa:
-    name: Build VT0N Shield v1.0 iOS IPA (Dedicated Viettel 0N App)
+    name: Build VT0N Shield v1.1 iOS IPA (Dedicated Viettel 0N App - Fixed)
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
@@ -109,7 +109,7 @@ workflows:
           fi
           cat /tmp/effective_ids.env
           mkdir -p vt0n_build/go-core vt0n_build/ios/VT0NShield/Assets.xcassets/AppIcon.appiconset vt0n_build/ios/PacketTunnel vt0n_build/ios/Frameworks
-      - name: Generate VT0NCore Go Engine (VLESS + WS + TLS + 7-Mode Darwin Anti-DPI), Test & Build XCFramework
+      - name: Generate VT0NCore Go Engine (VLESS + WS + TLS + 9-Mode Darwin Anti-DPI + DNS Cache), Test & Build XCFramework
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
@@ -206,6 +206,13 @@ workflows:
               DirectDNS  string `json:"directDNS"`
               EdgeIP     string `json:"edgeIP"`
               Conns      int64  `json:"conns"`
+              DNSOk      int64  `json:"dnsOk"`
+              TCPOk      int64  `json:"tcpOk"`
+            }
+
+            type dnsCacheEntry struct {
+              resp    []byte
+              expires time.Time
             }
 
             type coreState struct {
@@ -222,12 +229,18 @@ workflows:
               cancel     context.CancelFunc
               logFile    *os.File
               logMu      sync.Mutex
+              dnsCacheMu sync.Mutex
+              dnsCache   map[string]dnsCacheEntry
               upBytes    int64
               downBytes  int64
               connCount  int64
+              dnsOkCount int64
+              tcpOkCount int64
             }
 
-            var globalState = &coreState{}
+            var globalState = &coreState{
+              dnsCache: map[string]dnsCacheEntry{},
+            }
 
             func (s *coreState) logf(format string, args ...interface{}) {
               msg := fmt.Sprintf(format, args...)
@@ -492,13 +505,13 @@ workflows:
             }
 
             func queryUDP4DNS(ctx context.Context, serverIP, domain string) (string, bool) {
-              d := net.Dialer{Timeout: 900 * time.Millisecond}
+              d := net.Dialer{Timeout: 800 * time.Millisecond}
               conn, err := d.DialContext(ctx, "udp4", net.JoinHostPort(serverIP, "53"))
               if err != nil {
                 return "", false
               }
               defer conn.Close()
-              _ = conn.SetDeadline(time.Now().Add(900 * time.Millisecond))
+              _ = conn.SetDeadline(time.Now().Add(800 * time.Millisecond))
               if _, err := conn.Write(buildDNSQueryA(domain)); err != nil {
                 return "", false
               }
@@ -532,7 +545,7 @@ workflows:
                 dns string
                 ip  string
               }
-              pctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+              pctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
               defer cancel()
               ch := make(chan res, len(candidates))
               var wg sync.WaitGroup
@@ -692,6 +705,32 @@ workflows:
               return [][]byte{r1, r2}, true
             }
 
+            func splitTLSRecordChunks(record []byte, maxChunk int) ([][]byte, bool) {
+              if len(record) < 10 || record[0] != 0x16 || record[1] != 0x03 || maxChunk < 4 {
+                return nil, false
+              }
+              recLen := int(binary.BigEndian.Uint16(record[3:5]))
+              if 5+recLen != len(record) {
+                return nil, false
+              }
+              verMajor, verMinor := record[1], record[2]
+              payload := record[5:]
+              var out [][]byte
+              for len(payload) > 0 {
+                step := maxChunk
+                if step > len(payload) {
+                  step = len(payload)
+                }
+                seg := make([]byte, 5+step)
+                seg[0], seg[1], seg[2] = 0x16, verMajor, verMinor
+                binary.BigEndian.PutUint16(seg[3:5], uint16(step))
+                copy(seg[5:], payload[:step])
+                out = append(out, seg)
+                payload = payload[step:]
+              }
+              return out, len(out) > 1
+            }
+
             type antiDPIConn struct {
               net.Conn
               tc       *net.TCPConn
@@ -730,6 +769,40 @@ workflows:
               }
 
               switch c.mode {
+              case "frag-tiny":
+                rem := p
+                total := 0
+                for len(rem) > 0 {
+                  step := 5
+                  if step > len(rem) {
+                    step = len(rem)
+                  }
+                  n, err := c.Conn.Write(rem[:step])
+                  total += n
+                  if err != nil {
+                    return total, err
+                  }
+                  rem = rem[step:]
+                  if len(rem) > 0 {
+                    time.Sleep(2 * time.Millisecond)
+                  }
+                }
+                return total, nil
+
+              case "tlsrec-multi":
+                if recs, ok := splitTLSRecordChunks(p, 24); ok {
+                  for i, r := range recs {
+                    if _, err := c.Conn.Write(r); err != nil {
+                      return 0, err
+                    }
+                    if i+1 < len(recs) {
+                      time.Sleep(2 * time.Millisecond)
+                    }
+                  }
+                  return len(p), nil
+                }
+                return c.Conn.Write(p)
+
               case "tlsrec-split":
                 if recs, ok := splitTLSRecordAt(p, mid-5); ok {
                   if _, err := c.Conn.Write(recs[0]); err != nil {
@@ -867,7 +940,7 @@ workflows:
             }
 
             func dialWSOverAntiDPI(ctx context.Context, edgeIP string, cfg VT0NConfig, mode string) (*wsConn, string, error) {
-              d := net.Dialer{Timeout: 4 * time.Second}
+              d := net.Dialer{Timeout: 3500 * time.Millisecond}
               rawConn, err := d.DialContext(ctx, "tcp4", net.JoinHostPort(edgeIP, strconv.Itoa(cfg.Port)))
               if err != nil {
                 return nil, "tcp-err", err
@@ -876,7 +949,11 @@ workflows:
               if tc != nil {
                 _ = tc.SetNoDelay(true)
               }
-              _ = rawConn.SetDeadline(time.Now().Add(6 * time.Second))
+              deadline := time.Now().Add(4500 * time.Millisecond)
+              if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+                deadline = dl
+              }
+              _ = rawConn.SetDeadline(deadline)
 
               var transportConn net.Conn = rawConn
               if cfg.TLS {
@@ -1255,6 +1332,11 @@ workflows:
               }
               defer vstream.Close()
 
+              nOk := atomic.AddInt64(&s.tcpOkCount, 1)
+              if nOk <= 8 {
+                s.logf("[tcp-ok] #%d %s:%d via %s", nOk, dstHost, dstPort, mode)
+              }
+
               _, _ = client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 
               done := make(chan struct{}, 2)
@@ -1340,7 +1422,22 @@ workflows:
               ctx := s.ctx
               s.mu.Unlock()
 
-              if port == 53 {
+              if port == 53 && len(payload) > 12 {
+                cacheKey := string(payload[2:])
+                s.dnsCacheMu.Lock()
+                if ent, ok := s.dnsCache[cacheKey]; ok && time.Now().Before(ent.expires) {
+                  ans := make([]byte, len(ent.resp))
+                  copy(ans, ent.resp)
+                  ans[0], ans[1] = payload[0], payload[1]
+                  s.dnsCacheMu.Unlock()
+                  out := make([]byte, len(hdr)+len(ans))
+                  copy(out, hdr)
+                  copy(out[len(hdr):], ans)
+                  _, _ = udpConn.WriteToUDP(out, clientAddr)
+                  return
+                }
+                s.dnsCacheMu.Unlock()
+
                 dnsHost := host
                 if dnsHost == "" || dnsHost == "172.19.0.1" {
                   dnsHost = "1.1.1.1"
@@ -1348,10 +1445,11 @@ workflows:
                 tcpDNS := make([]byte, 2+len(payload))
                 binary.BigEndian.PutUint16(tcpDNS[0:2], uint16(len(payload)))
                 copy(tcpDNS[2:], payload)
-                dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+                dctx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
                 defer cancel()
                 vs, err := dialVLESS(dctx, edgeIP, cfg, uuidBytes, mode, 0x01, dnsHost, 53, tcpDNS)
                 if err != nil {
+                  s.logf("[dns-fail] %s:53 via %s: %v", dnsHost, mode, err)
                   return
                 }
                 defer vs.Close()
@@ -1367,6 +1465,20 @@ workflows:
                 if _, err := io.ReadFull(vs, ans); err != nil {
                   return
                 }
+                s.dnsCacheMu.Lock()
+                if len(s.dnsCache) > 256 {
+                  s.dnsCache = map[string]dnsCacheEntry{}
+                }
+                saved := make([]byte, len(ans))
+                copy(saved, ans)
+                s.dnsCache[cacheKey] = dnsCacheEntry{resp: saved, expires: time.Now().Add(90 * time.Second)}
+                s.dnsCacheMu.Unlock()
+
+                nDns := atomic.AddInt64(&s.dnsOkCount, 1)
+                if nDns <= 5 {
+                  s.logf("[dns-ok] #%d resolved via VLESS-TCP (%s)", nDns, mode)
+                }
+
                 out := make([]byte, len(hdr)+len(ans))
                 copy(out, hdr)
                 copy(out[len(hdr):], ans)
@@ -1374,7 +1486,7 @@ workflows:
                 return
               }
 
-              dctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+              dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
               defer cancel()
               vs, err := dialVLESS(dctx, edgeIP, cfg, uuidBytes, mode, 0x02, host, port, payload)
               if err != nil {
@@ -1399,13 +1511,13 @@ workflows:
               _, _ = udpConn.WriteToUDP(out, clientAddr)
             }
 
-            func runAllModeProbes(ctx context.Context, cfg VT0NConfig) ProbeReport {
-              cfg = normalizeConfig(cfg)
-              dnsUsed, edgeIP, err := resolveEdgeIP(ctx, cfg)
-              if err != nil {
-                return ProbeReport{Error: err.Error()}
+            func allAntiDPIModes(tlsEnabled bool) []string {
+              if !tlsEnabled {
+                return []string{"direct-clean"}
               }
-              modes := []string{
+              return []string{
+                "frag-tiny",
+                "tlsrec-multi",
                 "tlsrec-split",
                 "disorder-ttl",
                 "tlsrec-disorder",
@@ -1414,23 +1526,44 @@ workflows:
                 "decoy-sendfile",
                 "direct-clean",
               }
-              if !cfg.TLS {
-                modes = []string{"direct-clean"}
+            }
+
+            func runAllModeProbes(ctx context.Context, cfg VT0NConfig, stopOnFirst bool) ProbeReport {
+              cfg = normalizeConfig(cfg)
+              dnsUsed, edgeIP, err := resolveEdgeIP(ctx, cfg)
+              if err != nil {
+                return ProbeReport{Error: err.Error()}
               }
+              modes := allAntiDPIModes(cfg.TLS)
               results := make([]ProbeItem, len(modes))
+
+              pctx, cancelAll := context.WithTimeout(ctx, 4000*time.Millisecond)
+              defer cancelAll()
+
+              var winMu sync.Mutex
+              winner := ""
+              bestMS := int64(1<<62 - 1)
+
               var wg sync.WaitGroup
               for i, m := range modes {
                 wg.Add(1)
                 go func(idx int, mode string) {
                   defer wg.Done()
                   start := time.Now()
-                  pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-                  defer cancel()
                   ws, status, derr := dialWSOverAntiDPI(pctx, edgeIP, cfg, mode)
                   ms := time.Since(start).Milliseconds()
                   if derr == nil && ws != nil {
                     _ = ws.Close()
                     results[idx] = ProbeItem{Mode: mode, OK: true, MS: ms, Detail: status}
+                    winMu.Lock()
+                    if ms < bestMS {
+                      bestMS = ms
+                      winner = mode
+                    }
+                    winMu.Unlock()
+                    if stopOnFirst {
+                      cancelAll()
+                    }
                   } else {
                     det := status
                     if derr != nil {
@@ -1442,14 +1575,6 @@ workflows:
               }
               wg.Wait()
 
-              winner := ""
-              bestMS := int64(1<<62 - 1)
-              for _, r := range results {
-                if r.OK && r.MS < bestMS {
-                  bestMS = r.MS
-                  winner = r.Mode
-                }
-              }
               return ProbeReport{
                 DNS:     dnsUsed,
                 EdgeIP:  edgeIP,
@@ -1464,9 +1589,9 @@ workflows:
                 b, _ := json.Marshal(ProbeReport{Error: "JSON cau hinh khong hop le: " + err.Error()})
                 return string(b)
               }
-              ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+              ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
               defer cancel()
-              rep := runAllModeProbes(ctx, cfg)
+              rep := runAllModeProbes(ctx, cfg, false)
               b, _ := json.Marshal(rep)
               return string(b)
             }
@@ -1496,8 +1621,13 @@ workflows:
               globalState.cancel = cancel
               globalState.cfg = cfg
               globalState.uuidBytes = uuidBytes
+              globalState.dnsCacheMu.Lock()
+              globalState.dnsCache = map[string]dnsCacheEntry{}
+              globalState.dnsCacheMu.Unlock()
               atomic.StoreInt64(&globalState.upBytes, 0)
               atomic.StoreInt64(&globalState.downBytes, 0)
+              atomic.StoreInt64(&globalState.dnsOkCount, 0)
+              atomic.StoreInt64(&globalState.tcpOkCount, 0)
               globalState.mu.Unlock()
 
               globalState.logf("[VT0N] Starting core: %s:%d TLS=%v SNI=%s Host=%s Path=%s Mode=%s TTL=%d",
@@ -1508,7 +1638,9 @@ workflows:
               chosenMode := cfg.AntiDPIMode
 
               if chosenMode == "auto" {
-                rep := runAllModeProbes(ctx, cfg)
+                pctx, pcancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+                rep := runAllModeProbes(pctx, cfg, true)
+                pcancel()
                 if rep.Error != "" {
                   globalState.logf("[VT0N] Probe DNS failed: %s", rep.Error)
                   StopCore()
@@ -1517,14 +1649,16 @@ workflows:
                 dnsUsed = rep.DNS
                 edgeIP = rep.EdgeIP
                 for _, item := range rep.Results {
-                  globalState.logf("[VT0N-probe] %-16s -> ok=%v (%dms) %s", item.Mode, item.OK, item.MS, item.Detail)
+                  if item.Mode != "" {
+                    globalState.logf("[VT0N-probe] %-16s -> ok=%v (%dms) %s", item.Mode, item.OK, item.MS, item.Detail)
+                  }
                 }
                 if rep.Winner != "" {
                   chosenMode = rep.Winner
                   globalState.logf("[VT0N] Selected fastest winning mode: %s", chosenMode)
                 } else {
                   chosenMode = "tlsrec-disorder"
-                  globalState.logf("[VT0N] No mode returned 101 in probe -> fallback: %s", chosenMode)
+                  globalState.logf("[VT0N] No mode got 101 in fast probe -> fallback: %s", chosenMode)
                 }
               } else {
                 var rerr error
@@ -1616,6 +1750,8 @@ workflows:
                 DirectDNS:  globalState.directDNS,
                 EdgeIP:     globalState.edgeIP,
                 Conns:      atomic.LoadInt64(&globalState.connCount),
+                DNSOk:      atomic.LoadInt64(&globalState.dnsOkCount),
+                TCPOk:      atomic.LoadInt64(&globalState.tcpOkCount),
               }
               globalState.mu.Unlock()
               b, _ := json.Marshal(st)
@@ -1806,7 +1942,7 @@ workflows:
               port, cleanup := startMockVLESSServer(t, ub)
               defer cleanup()
 
-              for _, mode := range []string{"tlsrec-split", "oob-split", "direct-clean"} {
+              for _, mode := range []string{"frag-tiny", "tlsrec-multi", "tlsrec-split", "oob-split", "direct-clean"} {
                 testCfg := VT0NConfig{
                   UUID:           cfg.UUID,
                   Address:        "127.0.0.1",
@@ -1863,7 +1999,7 @@ workflows:
 
           echo "=== Generated VT0NCore ObjC header symbols ==="
           grep -E "Vt0ncore|FOUNDATION_EXPORT" ../ios/Frameworks/VT0NCore.xcframework/ios-arm64/VT0NCore.framework/Headers/*.h | head -n 30 || true
-      - name: Generate Native SwiftUI App, PacketTunnel, AppIcon, Build & Audit IPAs
+      - name: Generate Native SwiftUI App, Async Non-Blocking PacketTunnel, AppIcon, Build & Audit IPAs
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
@@ -1943,8 +2079,8 @@ workflows:
               "CFBundlePackageType": "APPL",
               "CFBundleInfoDictionaryVersion": "6.0",
               "CFBundleDevelopmentRegion": "vi",
-              "CFBundleShortVersionString": "1.0",
-              "CFBundleVersion": "1",
+              "CFBundleShortVersionString": "1.1",
+              "CFBundleVersion": "2",
               "LSRequiresIPhoneOS": True,
               "UIApplicationSceneManifest": {
                   "UIApplicationSupportsMultipleScenes": False,
@@ -1967,8 +2103,8 @@ workflows:
               "CFBundlePackageType": "XPC!",
               "CFBundleInfoDictionaryVersion": "6.0",
               "CFBundleDevelopmentRegion": "vi",
-              "CFBundleShortVersionString": "1.0",
-              "CFBundleVersion": "1",
+              "CFBundleShortVersionString": "1.1",
+              "CFBundleVersion": "2",
               "NSExtension": {
                   "NSExtensionPointIdentifier": "com.apple.networkextension.packet-tunnel",
                   "NSExtensionPrincipalClass": "$(PRODUCT_MODULE_NAME).PacketTunnelProvider",
@@ -2054,6 +2190,18 @@ workflows:
                 let error: String?
             }}
 
+            struct EngineStatsDTO: Codable {{
+                let running: Bool
+                let upBytes: Int64
+                let downBytes: Int64
+                let activeMode: String
+                let directDNS: String
+                let edgeIP: String
+                let conns: Int64
+                let dnsOk: Int64?
+                let tcpOk: Int64?
+            }}
+
             final class VPNController: ObservableObject {{
                 @Published var profile: VT0NProfile = VT0NProfile()
                 @Published var status: NEVPNStatus = .disconnected
@@ -2062,6 +2210,7 @@ workflows:
                 @Published var isProbing: Bool = false
                 @Published var ipResultText: String = ""
                 @Published var logText: String = ""
+                @Published var liveStatsText: String = ""
 
                 private var manager: NETunnelProviderManager?
                 private var obs: NSObjectProtocol?
@@ -2149,15 +2298,42 @@ workflows:
                 func syncStatus() {{
                     guard let m = manager else {{
                         status = .disconnected
+                        liveStatsText = ""
                         return
                     }}
                     status = m.connection.status
                     switch status {{
-                    case .connected: statusMessage = "Da ket noi VPN (\\(profile.antiDPIMode))"
-                    case .connecting: statusMessage = "Dang ket noi Viettel 0N..."
-                    case .disconnecting: statusMessage = "Dang ngat ket noi..."
-                    case .reasserting: statusMessage = "Dang ket noi lai..."
-                    default: statusMessage = "Da ngat ket noi"
+                    case .connected:
+                        statusMessage = "Da ket noi VPN (\\(profile.antiDPIMode))"
+                        pollLiveStats()
+                    case .connecting:
+                        statusMessage = "Dang ket noi Viettel 0N..."
+                    case .disconnecting:
+                        statusMessage = "Dang ngat ket noi..."
+                    case .reasserting:
+                        statusMessage = "Dang ket noi lai..."
+                    default:
+                        statusMessage = "Da ngat ket noi"
+                        liveStatsText = ""
+                    }}
+                }}
+
+                func pollLiveStats() {{
+                    guard let session = manager?.connection as? NETunnelProviderSession,
+                          status == .connected else {{ return }}
+                    guard let msg = "stats".data(using: .utf8) else {{ return }}
+                    try? session.sendProviderMessage(msg) {{ [weak self] resp in
+                        guard let resp = resp,
+                              let st = try? JSONDecoder().decode(EngineStatsDTO.self, from: resp) else {{ return }}
+                        let upKB = Double(st.upBytes) / 1024.0
+                        let dnKB = Double(st.downBytes) / 1024.0
+                        let txt = String(
+                            format: "Mode: %@ • Edge: %@ • DNS: %@ • ↑%.1fKB ↓%.1fKB • TCP:%lld DNS:%lld",
+                            st.activeMode, st.edgeIP, st.directDNS, upKB, dnKB, st.tcpOk ?? 0, st.dnsOk ?? 0
+                        )
+                        DispatchQueue.main.async {{
+                            self?.liveStatsText = txt
+                        }}
                     }}
                 }}
 
@@ -2225,7 +2401,7 @@ workflows:
                     guard !isProbing else {{ return }}
                     saveProfile()
                     isProbing = true
-                    statusMessage = "Dang kiem thu 7 che do Anti-DPI tren mang hien tai..."
+                    statusMessage = "Dang kiem thu 9 che do Anti-DPI tren mang hien tai..."
                     let json = profile.toJSON()
                     DispatchQueue.global(qos: .userInitiated).async {{ [weak self] in
                         let out = Vt0ncoreProbeModes(json)
@@ -2241,7 +2417,7 @@ workflows:
                             }} else if let e = rep?.error, !e.isEmpty {{
                                 self.statusMessage = "Loi kiem thu: \\(e)"
                             }} else {{
-                                self.statusMessage = "Ca 7 che do deu chua nhan 101 tren mang nay (xem chi tiet ben duoi)."
+                                self.statusMessage = "Ca 9 che do deu chua nhan 101 tren mang nay (xem chi tiet ben duoi)."
                             }}
                         }}
                     }}
@@ -2271,11 +2447,22 @@ workflows:
                 }}
 
                 func refreshLogs() {{
+                    if let session = manager?.connection as? NETunnelProviderSession,
+                       (status == .connected || status == .connecting),
+                       let msg = "logs".data(using: .utf8) {{
+                        try? session.sendProviderMessage(msg) {{ [weak self] resp in
+                            if let resp = resp, let s = String(data: resp, encoding: .utf8), !s.isEmpty {{
+                                DispatchQueue.main.async {{
+                                    self?.logText = s
+                                }}
+                            }}
+                        }}
+                    }}
                     let path = AppConstants.logFilePath()
                     if let content = try? String(contentsOfFile: path, encoding: .utf8), !content.isEmpty {{
                         let lines = content.split(separator: "\\n", omittingEmptySubsequences: false)
                         self.logText = lines.suffix(120).joined(separator: "\\n")
-                    }} else {{
+                    }} else if self.logText.isEmpty {{
                         self.logText = "(Chua co nhat ky — hay bam Ket noi de xem log tu PacketTunnel)"
                     }}
                 }}
@@ -2329,6 +2516,7 @@ workflows:
 
             struct HomeTabView: View {
                 @EnvironmentObject var vpn: VPNController
+                private let statsTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
                 private var isConnected: Bool { vpn.status == .connected }
                 private var isBusy: Bool { vpn.status == .connecting || vpn.status == .disconnecting || vpn.status == .reasserting }
@@ -2342,10 +2530,10 @@ workflows:
                 var body: some View {
                     NavigationView {
                         ScrollView {
-                            VStack(spacing: 18) {
+                            VStack(spacing: 16) {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text("VT0N Shield v1.0")
+                                        Text("VT0N Shield v1.1")
                                             .font(.title2.bold())
                                         Text("Chuyen dung Viettel 0N • Darwin Anti-DPI")
                                             .font(.caption)
@@ -2366,20 +2554,20 @@ workflows:
                                     ZStack {
                                         Circle()
                                             .stroke(ringColor.opacity(0.25), lineWidth: 16)
-                                            .frame(width: 196, height: 196)
+                                            .frame(width: 190, height: 190)
                                         Circle()
                                             .stroke(ringColor, lineWidth: 5)
-                                            .frame(width: 170, height: 170)
+                                            .frame(width: 164, height: 164)
                                         VStack(spacing: 8) {
                                             Image(systemName: "power")
-                                                .font(.system(size: 46, weight: .semibold))
+                                                .font(.system(size: 44, weight: .semibold))
                                             Text(isConnected ? "DA KET NOI" : (isBusy ? "DANG XU LY" : "KET NOI"))
                                                 .font(.subheadline.bold())
                                         }
                                         .foregroundColor(ringColor)
                                     }
                                 }
-                                .padding(.vertical, 8)
+                                .padding(.vertical, 6)
 
                                 Text(vpn.statusMessage)
                                     .font(.footnote)
@@ -2387,12 +2575,23 @@ workflows:
                                     .multilineTextAlignment(.center)
                                     .padding(.horizontal)
 
+                                if !vpn.liveStatsText.isEmpty {
+                                    Text(vpn.liveStatsText)
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(.green)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Color.green.opacity(0.10))
+                                        .cornerRadius(10)
+                                        .padding(.horizontal)
+                                }
+
                                 HStack(spacing: 12) {
                                     Button(action: { vpn.runBenchmark() }) {
                                         HStack {
                                             if vpn.isProbing { ProgressView().scaleEffect(0.8) }
                                             Image(systemName: "waveform.path.ecg")
-                                            Text("Test 7 che do 0N")
+                                            Text("Test 9 che do 0N")
                                                 .font(.subheadline.bold())
                                         }
                                         .frame(maxWidth: .infinity)
@@ -2448,7 +2647,7 @@ workflows:
 
                                 if let rep = vpn.probeReport, let items = rep.results {
                                     VStack(alignment: .leading, spacing: 8) {
-                                        Text("KET QUA KIEM THU 7 CHE DO (DNS: \(rep.dns ?? "-"), IP: \(rep.edgeIP ?? "-"))")
+                                        Text("KET QUA KIEM THU 9 CHE DO (DNS: \(rep.dns ?? "-"), IP: \(rep.edgeIP ?? "-"))")
                                             .font(.caption.bold())
                                             .foregroundColor(.cyan)
                                         ForEach(items) { item in
@@ -2481,7 +2680,13 @@ workflows:
                         }
                         .background(Color(red: 0.04, green: 0.07, blue: 0.14).ignoresSafeArea())
                         .navigationBarHidden(true)
+                        .onReceive(statsTimer) { _ in
+                            if vpn.status == .connected {
+                                vpn.pollLiveStats()
+                            }
+                        }
                     }
+                    .navigationViewStyle(StackNavigationViewStyle())
                 }
             }
 
@@ -2492,6 +2697,8 @@ workflows:
 
                 private let dpiModes = [
                     "auto",
+                    "frag-tiny",
+                    "tlsrec-multi",
                     "tlsrec-split",
                     "disorder-ttl",
                     "tlsrec-disorder",
@@ -2585,6 +2792,7 @@ workflows:
                             Alert(title: Text("VT0N Shield"), message: Text(pasteAlert), dismissButton: .default(Text("OK")))
                         }
                     }
+                    .navigationViewStyle(StackNavigationViewStyle())
                 }
             }
 
@@ -2618,6 +2826,7 @@ workflows:
                         .onAppear { vpn.refreshLogs() }
                         .onReceive(timer) { _ in vpn.refreshLogs() }
                     }
+                    .navigationViewStyle(StackNavigationViewStyle())
                 }
             }
           """).lstrip()
@@ -2632,12 +2841,29 @@ workflows:
             class PacketTunnelProvider: NEPacketTunnelProvider {{
                 private let appGroupID = "{app_grp}"
                 private let configKey = "vt0n_active_config_json"
+                private let tunQueue = DispatchQueue(label: "com.custom.vt0nshield.tun2socks", qos: .userInitiated)
+                private let startQueue = DispatchQueue(label: "com.custom.vt0nshield.start", qos: .userInitiated)
 
                 private func sharedLogPath() -> String {{
                     if let dir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {{
                         return dir.appendingPathComponent("vt0n.log").path
                     }}
                     return FileManager.default.temporaryDirectory.appendingPathComponent("vt0n.log").path
+                }}
+
+                private func appendLog(_ msg: String) {{
+                    let line = "\\(Date()) \\(msg)\\n"
+                    let path = sharedLogPath()
+                    if let data = line.data(using: .utf8) {{
+                        if FileManager.default.fileExists(atPath: path),
+                           let fh = try? FileHandle(forWritingTo: URL(fileURLWithPath: path)) {{
+                            _ = try? fh.seekToEnd()
+                            try? fh.write(contentsOf: data)
+                            try? fh.close()
+                        }} else {{
+                            try? data.write(to: URL(fileURLWithPath: path))
+                        }}
+                    }}
                 }}
 
                 private func resolveConfigJSON(options: [String: NSObject]?) -> String? {{
@@ -2655,8 +2881,22 @@ workflows:
                     return nil
                 }}
 
+                private func extractEdgeIPFromStats() -> String? {{
+                    let statsJSON = Vt0ncoreGetStats()
+                    guard let d = statsJSON.data(using: .utf8),
+                          let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                          let ip = obj["edgeIP"] as? String,
+                          !ip.isEmpty,
+                          ip.split(separator: ".").count == 4 else {{
+                        return nil
+                    }}
+                    return ip
+                }}
+
                 override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {{
+                    appendLog("[TUN] startTunnel invoked")
                     guard let configJSON = resolveConfigJSON(options: options) else {{
+                        appendLog("[TUN] ERROR: missing configJSON")
                         let err = NSError(domain: "VT0NShield", code: 1, userInfo: [NSLocalizedDescriptionKey: "Khong tim thay cau hinh VLESS"])
                         completionHandler(err)
                         return
@@ -2670,66 +2910,104 @@ workflows:
                     }}
 
                     let logPath = sharedLogPath()
-                    let errStr = Vt0ncoreStartCore(configJSON, logPath)
-                    if !errStr.isEmpty {{
-                        let err = NSError(domain: "VT0NShield", code: 2, userInfo: [NSLocalizedDescriptionKey: errStr])
-                        completionHandler(err)
-                        return
-                    }}
-
-                    let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "172.19.0.2")
-                    settings.mtu = NSNumber(value: mtu)
-
-                    let ipv4 = NEIPv4Settings(addresses: ["172.19.0.1"], subnetMasks: ["255.255.255.252"])
-                    ipv4.includedRoutes = [NEIPv4Route.default()]
-                    ipv4.excludedRoutes = [
-                        NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
-                        NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
-                        NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
-                        NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
-                        NEIPv4Route(destinationAddress: "203.113.131.1", subnetMask: "255.255.255.255"),
-                        NEIPv4Route(destinationAddress: "203.113.131.2", subnetMask: "255.255.255.255"),
-                        NEIPv4Route(destinationAddress: "123.23.23.23", subnetMask: "255.255.255.255"),
-                    ]
-                    settings.ipv4Settings = ipv4
-
-                    let dns = NEDNSSettings(servers: ["1.1.1.1", "8.8.8.8"])
-                    dns.matchDomains = [""]
-                    settings.dnsSettings = dns
-
-                    setTunnelNetworkSettings(settings) {{ [weak self] setErr in
-                        if let setErr = setErr {{
-                            Vt0ncoreStopCore()
-                            completionHandler(setErr)
+                    startQueue.async {{ [weak self] in
+                        guard let self = self else {{
+                            completionHandler(NSError(domain: "VT0NShield", code: 3, userInfo: [NSLocalizedDescriptionKey: "Provider released"]))
                             return
                         }}
 
-                        let tunYaml = \"\"\"
-                        tunnel:
-                          mtu: \\(mtu)
-                        socks5:
-                          port: 10808
-                          address: 127.0.0.1
-                          udp: 'udp'
-                        misc:
-                          task-stack-size: 20480
-                          connect-timeout: 5000
-                          read-write-timeout: 60000
-                          log-file: stderr
-                          log-level: warn
-                        \"\"\"
-
-                        Socks5Tunnel.run(withConfig: .string(content: tunYaml)) {{ _ in
-                            _ = self
+                        let errStr = Vt0ncoreStartCore(configJSON, logPath)
+                        if !errStr.isEmpty {{
+                            self.appendLog("[TUN] StartCore failed: \\(errStr)")
+                            let err = NSError(domain: "VT0NShield", code: 2, userInfo: [NSLocalizedDescriptionKey: errStr])
+                            completionHandler(err)
+                            return
                         }}
-                        completionHandler(nil)
+
+                        let edgeIP = self.extractEdgeIPFromStats()
+                        self.appendLog("[TUN] StartCore OK, edgeIP=\\(edgeIP ?? "none"), configuring utun (mtu=\\(mtu))")
+
+                        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: edgeIP ?? "172.19.0.2")
+                        settings.mtu = NSNumber(value: mtu)
+
+                        let ipv4 = NEIPv4Settings(addresses: ["172.19.0.1"], subnetMasks: ["255.255.255.252"])
+                        ipv4.includedRoutes = [NEIPv4Route.default()]
+                        var excluded: [NEIPv4Route] = [
+                            NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
+                            NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
+                            NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+                            NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+                            NEIPv4Route(destinationAddress: "203.113.131.0", subnetMask: "255.255.255.0"),
+                            NEIPv4Route(destinationAddress: "123.23.23.23", subnetMask: "255.255.255.255"),
+                        ]
+                        if let ip = edgeIP {{
+                            excluded.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
+                        }}
+                        ipv4.excludedRoutes = excluded
+                        settings.ipv4Settings = ipv4
+
+                        let dns = NEDNSSettings(servers: ["1.1.1.1", "8.8.8.8"])
+                        dns.matchDomains = [""]
+                        settings.dnsSettings = dns
+
+                        self.setTunnelNetworkSettings(settings) {{ [weak self] setErr in
+                            if let setErr = setErr {{
+                                self?.appendLog("[TUN] setTunnelNetworkSettings error: \\(setErr.localizedDescription)")
+                                Vt0ncoreStopCore()
+                                completionHandler(setErr)
+                                return
+                            }}
+
+                            self?.appendLog("[TUN] setTunnelNetworkSettings OK -> notifying iOS connected & starting async HevSocks5Tunnel")
+                            let tunYaml = \"\"\"
+                            tunnel:
+                              mtu: \\(mtu)
+                            socks5:
+                              port: 10808
+                              address: 127.0.0.1
+                              udp: 'udp'
+                            misc:
+                              task-stack-size: 20480
+                              connect-timeout: 5000
+                              read-write-timeout: 60000
+                              log-file: stderr
+                              log-level: warn
+                            \"\"\"
+
+                            // Complete startTunnel immediately; launch blocking tunnel loop on background tunQueue
+                            completionHandler(nil)
+
+                            self?.tunQueue.async {{
+                                Socks5Tunnel.run(withConfig: .string(content: tunYaml)) {{ code in
+                                    self?.appendLog("[TUN] HevSocks5Tunnel exited code=\\(code)")
+                                }}
+                            }}
+                        }}
                     }}
                 }}
 
                 override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {{
+                    appendLog("[TUN] stopTunnel reason=\\(reason.rawValue)")
                     Socks5Tunnel.quit()
                     Vt0ncoreStopCore()
                     completionHandler()
+                }}
+
+                override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {{
+                    let cmd = String(data: messageData, encoding: .utf8) ?? ""
+                    if cmd == "stats" {{
+                        let st = Vt0ncoreGetStats()
+                        completionHandler?(st.data(using: .utf8))
+                        return
+                    }}
+                    if cmd == "logs" {{
+                        let path = sharedLogPath()
+                        let txt = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+                        let tail = txt.split(separator: "\\n", omittingEmptySubsequences: false).suffix(120).joined(separator: "\\n")
+                        completionHandler?(tail.data(using: .utf8))
+                        return
+                    }}
+                    completionHandler?(nil)
                 }}
             }}
           """).lstrip()
@@ -2762,8 +3040,8 @@ workflows:
                     CODE_SIGN_ENTITLEMENTS: VT0NShield/VT0NShield.entitlements
                     SWIFT_VERSION: "5.0"
                     TARGETED_DEVICE_FAMILY: "1,2"
-                    MARKETING_VERSION: "1.0"
-                    CURRENT_PROJECT_VERSION: "1"
+                    MARKETING_VERSION: "1.1"
+                    CURRENT_PROJECT_VERSION: "2"
                     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
                     OTHER_LDFLAGS: "-lresolv"
                 dependencies:
@@ -2787,8 +3065,8 @@ workflows:
                     CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
                     SWIFT_VERSION: "5.0"
                     TARGETED_DEVICE_FAMILY: "1,2"
-                    MARKETING_VERSION: "1.0"
-                    CURRENT_PROJECT_VERSION: "1"
+                    MARKETING_VERSION: "1.1"
+                    CURRENT_PROJECT_VERSION: "2"
                     APPLICATION_EXTENSION_API_ONLY: "YES"
                     OTHER_LDFLAGS: "-lresolv"
                 dependencies:
@@ -2803,7 +3081,7 @@ workflows:
                     PacketTunnel: all
           """).lstrip()
           open("project.yml", "w", encoding="utf-8").write(proj_yml)
-          print("Generated complete native VT0NShield iOS project!")
+          print("Generated complete native VT0NShield v1.1 iOS project!")
           PY
           python3 /tmp/gen_ios_app.py
           rm -f /tmp/gen_ios_app.py
@@ -2836,7 +3114,7 @@ workflows:
           test -f "$APP/VT0NShield"
           test -f "$EXT/PacketTunnel"
 
-          python3 -c 'import os,sys; grp=os.environ["EFFECTIVE_APP_GROUP"].encode(); app_b=open(sys.argv[1],"rb").read(); ext_b=open(sys.argv[2],"rb").read(); assert grp in app_b, "Missing App Group in VT0NShield"; assert grp in ext_b, "Missing App Group in PacketTunnel"; assert b"203.113.131.1" in ext_b and b"decoy-sendfile" in ext_b, "Missing VT0NCore engine in PacketTunnel"; print("BINARY CHECK PASS: VT0NCore 7-Mode Anti-DPI + App Group", grp.decode())' "$APP/VT0NShield" "$EXT/PacketTunnel"
+          python3 -c 'import os,sys; grp=os.environ["EFFECTIVE_APP_GROUP"].encode(); app_b=open(sys.argv[1],"rb").read(); ext_b=open(sys.argv[2],"rb").read(); assert grp in app_b, "Missing App Group in VT0NShield"; assert grp in ext_b, "Missing App Group in PacketTunnel"; assert b"203.113.131.1" in ext_b and b"frag-tiny" in ext_b and b"decoy-sendfile" in ext_b, "Missing VT0NCore 9-Mode engine in PacketTunnel"; print("BINARY CHECK PASS: VT0NCore 9-Mode Anti-DPI + Async PacketTunnel + App Group", grp.decode())' "$APP/VT0NShield" "$EXT/PacketTunnel"
 
           for FW_DIR in "$APP/Frameworks" "$EXT/Frameworks"; do
             if [ -d "$FW_DIR" ]; then
@@ -2877,8 +3155,8 @@ workflows:
               data["CFBundlePackageType"] = pkg_type
               data["CFBundleInfoDictionaryVersion"] = "6.0"
               data["CFBundleDevelopmentRegion"] = "vi"
-              data["CFBundleShortVersionString"] = "1.0"
-              data["CFBundleVersion"] = "1"
+              data["CFBundleShortVersionString"] = "1.1"
+              data["CFBundleVersion"] = "2"
               data["MinimumOSVersion"] = "15.0"
               data["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
               data["UIDeviceFamily"] = [1, 2]
@@ -2905,7 +3183,7 @@ workflows:
           find build/Payload -type f -exec chmod 644 {} +
           chmod 755 "$APP/VT0NShield" "$EXT/PacketTunnel"
 
-          (cd build && ditto -c -k --norsrc --keepParent Payload VT0NShield-v1.0-Ready-XML-Unsigned.ipa)
+          (cd build && ditto -c -k --norsrc --keepParent Payload VT0NShield-v1.1-Ready-XML-Unsigned.ipa)
 
           plutil -convert binary1 "$APP/Info.plist" "$EXT/Info.plist"
           plutil -lint "$APP/Info.plist" "$EXT/Info.plist"
@@ -2917,7 +3195,7 @@ workflows:
             echo "ERROR: Info.plist=not bound!"
             exit 1
           fi
-          (cd build && ditto -c -k --norsrc --keepParent Payload VT0NShield-v1.0-Ready-AdHoc.ipa)
+          (cd build && ditto -c -k --norsrc --keepParent Payload VT0NShield-v1.1-Ready-AdHoc.ipa)
 
           cat <<'PY' > /tmp/build_udid_ent.py
           import os, plistlib
@@ -2969,7 +3247,7 @@ workflows:
             test -n "$SIGN_SHA1"
             codesign --force --sign "$SIGN_SHA1" --keychain "$KEYCHAIN" --entitlements /tmp/ext_signed.entitlements --generate-entitlement-der "$EXT"
             codesign --force --sign "$SIGN_SHA1" --keychain "$KEYCHAIN" --entitlements /tmp/app_signed.entitlements --generate-entitlement-der "$APP"
-            (cd build && ditto -c -k --norsrc --keepParent Payload VT0NShield-v1.0-UDID-Signed.ipa)
+            (cd build && ditto -c -k --norsrc --keepParent Payload VT0NShield-v1.1-UDID-Signed.ipa)
           fi
 
           cat <<'SWIFT' > /tmp/sim_vt0n.swift
@@ -3003,7 +3281,7 @@ workflows:
             rm -rf /tmp/ios_sim && mkdir -p /tmp/ios_sim
             ditto -x -k "$IPA" /tmp/ios_sim
             swift /tmp/sim_vt0n.swift /tmp/ios_sim
-            if [ "$IPA" != "VT0NShield-v1.0-Ready-XML-Unsigned.ipa" ]; then
+            if [ "$IPA" != "VT0NShield-v1.1-Ready-XML-Unsigned.ipa" ]; then
               codesign --verify --deep --strict --verbose=2 /tmp/ios_sim/Payload/VT0NShield.app
             fi
           done
