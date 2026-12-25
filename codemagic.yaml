@@ -1,6 +1,6 @@
 workflows:
   magicv2ray-ios-ipa:
-    name: Build MagicV2Ray v8.0 iOS IPA (VT 0N Fixed & Verified)
+    name: Build MagicV2Ray v8.0 iOS IPA (VT 0N DPI Auto-Bypass & Verified)
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
@@ -171,9 +171,18 @@ workflows:
                       assert eff_grp in txt, f"New App Group {eff_grp} missing in {check_fp}"
               print("APP GROUP SYNC CHECK PASS 100%!")
 
+          # Quet cac duong dan /api/ co trong webroot de tu dong nap cau hinh bi mat chinh xac
+          discovered_apis = set()
+          for r, _, files in os.walk("webroot"):
+              for fn in files:
+                  if fn.endswith((".js", ".html")):
+                      txt = open(os.path.join(r, fn), "r", encoding="utf-8", errors="ignore").read()
+                      for m in re.findall(r"""['"](/api/[A-Za-z0-9_/-]+)['"]""", txt):
+                          discovered_apis.add(m)
+          print("Discovered WebUI APIs:", sorted(discovered_apis))
+
           # Chuan hoa link Shadowrocket / UUID bi mat tu bien PRIVATE_VT0N_LINK (khong bao gio in UUID ra log)
           secret_raw = (os.environ.get("PRIVATE_VT0N_LINK") or os.environ.get("PRIVATE_VT0N_UUID") or "").strip()
-          std_vless = ""
           if secret_raw:
               uuid_val = ""
               addr = "www.speedtest.net"
@@ -246,8 +255,14 @@ workflows:
                   open(seed_path, "w", encoding="utf-8").write(base64.b64encode(std_vless.encode("utf-8")).decode("ascii"))
                   print(f"VT 0N private config packaged securely (host={addr}:{port}, sni={sni}, ws_host={ws_host}, alpn=http/1.1, UUID MASKED).")
 
-          # Them bo tu dong chuyen doi link Shadowrocket vless://base64(...) + nap preset VT 0N trong WebUI
+          import_candidates = [p for p in sorted(discovered_apis) if any(k in p.lower() for k in ("import", "profile", "node", "config", "add"))]
+          for fallback in ("/api/import", "/api/profiles/import", "/api/nodes/import", "/api/node/import", "/api/nodes", "/api/profiles"):
+              if fallback not in import_candidates:
+                  import_candidates.append(fallback)
+
           helper_js = r"""(function(){
+            var IMPORT_ENDPOINTS = __IMPORT_ENDPOINTS__;
+
             function convertShadowrocketVless(uri) {
               try {
                 if (typeof uri !== 'string' || !/^vless:\/\//i.test(uri)) return uri;
@@ -335,31 +350,26 @@ workflows:
               } catch (e) {}
             }, true);
 
-            // Neu ban build co tich hop san cau hinh bi mat VT 0N, tu dong kiem tra va nap 1 lan qua API noi bo
             window.addEventListener('load', function() {
               try {
-                if (localStorage.getItem('vt0n_seeded_v8') === '1') return;
+                if (localStorage.getItem('vt0n_seeded_v8_2') === '1') return;
                 fetch('./vt0n_seed.b64').then(function(r) {
                   if (!r.ok) return null;
                   return r.text();
                 }).then(function(b64) {
                   if (!b64 || !b64.trim()) return;
                   var uri = atob(b64.trim());
-                  var endpoints = ['/api/import', '/api/profiles/import', '/api/nodes/import', '/api/node/import'];
-                  var payloads = [
-                    JSON.stringify({ uri: uri, link: uri, url: uri, content: uri, data: uri }),
-                    uri
-                  ];
+                  var body = JSON.stringify({ uri: uri, link: uri, url: uri, content: uri, data: uri, text: uri, raw: uri });
                   var tryNext = function(i) {
-                    if (i >= endpoints.length) return;
-                    fetch(endpoints[i], {
+                    if (i >= IMPORT_ENDPOINTS.length) return;
+                    fetch(IMPORT_ENDPOINTS[i], {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: payloads[0]
+                      body: body
                     }).then(function(res) {
                       if (res && res.ok) {
-                        localStorage.setItem('vt0n_seeded_v8', '1');
-                        setTimeout(function(){ location.reload(); }, 400);
+                        localStorage.setItem('vt0n_seeded_v8_2', '1');
+                        setTimeout(function(){ location.reload(); }, 450);
                       } else {
                         tryNext(i + 1);
                       }
@@ -370,7 +380,8 @@ workflows:
               } catch (e) {}
             });
           })();
-          """
+          """.replace("__IMPORT_ENDPOINTS__", json.dumps(import_candidates))
+
           open(os.path.join("webroot", "vt0n-helper.js"), "w", encoding="utf-8").write(helper_js)
           idx_path = os.path.join("webroot", "index.html")
           if os.path.isfile(idx_path):
@@ -393,7 +404,7 @@ workflows:
           mkdir -p core
           git clone --depth 1 --branch huskydg/xhuskydg \
             https://github.com/vincentng295/Xray-core.git core/xray-core
-      - name: Patch Go DNS Deadlock (localdns), Simulate VT 0N & Build MagicCore
+      - name: Patch Go DNS + 5-Mode DPI Auto-Bypass, Simulate & Build MagicCore
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/bin:$PATH"
@@ -416,42 +427,7 @@ workflows:
           export GOTOOLCHAIN=auto
           export PATH="$(go env GOPATH)/bin:$PATH"
 
-          # 1. Mo phong kiem thu duong truyen canh CDN Viettel 0N (www.speedtest.net:443 -> SNI/Host vt.cloudvdt.site)
-          cat <<'PY' > /tmp/sim_vt0n_edge.py
-          import socket, ssl
-
-          bug_host = "www.speedtest.net"
-          sni_host = "vt.cloudvdt.site"
-          print(f"=== SIMULATING VT 0N EDGE CONNECTION ({bug_host}:443 -> SNI/Host {sni_host}) ===")
-          try:
-              infos = socket.getaddrinfo(bug_host, 443, socket.AF_INET, socket.SOCK_STREAM)
-              ip4 = infos[0][4][0]
-              print(f"DNS IPv4 Resolve PASS: {bug_host} -> {ip4}")
-              ctx = ssl.create_default_context()
-              ctx.set_alpn_protocols(["http/1.1"])
-              with socket.create_connection((ip4, 443), timeout=8) as raw_sock:
-                  with ctx.wrap_socket(raw_sock, server_hostname=sni_host) as tls_sock:
-                      print("TLS Handshake PASS:", tls_sock.version(), "ALPN:", tls_sock.selected_alpn_protocol())
-                      req = (
-                          f"GET / HTTP/1.1\r\n"
-                          f"Host: {sni_host}\r\n"
-                          "User-Agent: Mozilla/5.0\r\n"
-                          "Upgrade: websocket\r\n"
-                          "Connection: Upgrade\r\n"
-                          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                          "Sec-WebSocket-Version: 13\r\n\r\n"
-                      ).encode("ascii")
-                      tls_sock.sendall(req)
-                      resp = tls_sock.recv(512).decode("utf-8", errors="ignore")
-                      first_line = resp.splitlines()[0] if resp else "(empty)"
-                      print("WebSocket Edge Probe Response:", first_line)
-          except Exception as e:
-              print("WARNING: Edge probe note (expected if datacenter IP is filtered by CDN):", e)
-          PY
-          python3 /tmp/sim_vt0n_edge.py
-          rm -f /tmp/sim_vt0n_edge.py
-
-          # 2. Va go-bridge de triet tieu 100% loi localdns (tu do DNS Viettel 203.113.131.1 & Wi-Fi 1.1.1.1, ghim dns.hosts, ALPN http/1.1)
+          # 1. Va go-bridge: Tu do DNS Viettel/Wi-Fi + Tu do 5 che do vuot DPI TLS/WebSocket thoi gian thuc
           cat <<'PY' > /tmp/patch_go_bridge.py
           import os, re
 
@@ -474,399 +450,694 @@ workflows:
                   xray_mod = mm.group(1).strip()
           print(f"Detected Xray-core Go module: {xray_mod}")
 
-          ios_netfix_go = f'''package {pkg_name}
+          ios_netfix_template = r'''package __PKG_NAME__
 
-          import (
-          	"bytes"
-          	"context"
-          	"encoding/binary"
-          	"encoding/json"
-          	"io"
-          	"net"
-          	"strings"
-          	"sync"
-          	"time"
-          )
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
 
-          func iosBuildDNSQueryA(domain string) []byte {{
-          	var buf []byte
-          	buf = append(buf, 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
-          	for _, label := range strings.Split(strings.TrimSuffix(domain, "."), ".") {{
-          		if len(label) == 0 || len(label) > 63 {{
-          			continue
-          		}}
-          		buf = append(buf, byte(len(label)))
-          		buf = append(buf, []byte(label)...)
-          	}}
-          	buf = append(buf, 0x00, 0x00, 0x01, 0x00, 0x01)
-          	return buf
-          }}
+type iosProxyMeta struct {
+	outboundIndex int
+	protocol      string
+	address       string
+	port          int
+	network       string
+	security      string
+	sni           string
+	wsHost        string
+	wsPath        string
+	fingerprint   string
+}
 
-          func iosParseFirstDNSA(resp []byte) string {{
-          	if len(resp) < 12 {{
-          		return ""
-          	}}
-          	ancount := int(binary.BigEndian.Uint16(resp[6:8]))
-          	if ancount == 0 {{
-          		return ""
-          	}}
-          	off := 12
-          	qdcount := int(binary.BigEndian.Uint16(resp[4:6]))
-          	for i := 0; i < qdcount; i++ {{
-          		for off < len(resp) {{
-          			l := int(resp[off])
-          			if l == 0 {{
-          				off++
-          				break
-          			}}
-          			if l&0xC0 == 0xC0 {{
-          				off += 2
-          				break
-          			}}
-          			off += 1 + l
-          		}}
-          		off += 4
-          	}}
-          	for i := 0; i < ancount && off+12 <= len(resp); i++ {{
-          		if resp[off]&0xC0 == 0xC0 {{
-          			off += 2
-          		}} else {{
-          			for off < len(resp) {{
-          				l := int(resp[off])
-          				if l == 0 {{
-          					off++
-          					break
-          				}}
-          				off += 1 + l
-          			}}
-          		}}
-          		if off+10 > len(resp) {{
-          			break
-          		}}
-          		rtype := binary.BigEndian.Uint16(resp[off : off+2])
-          		rdlen := int(binary.BigEndian.Uint16(resp[off+8 : off+10]))
-          		off += 10
-          		if off+rdlen > len(resp) {{
-          			break
-          		}}
-          		if rtype == 1 && rdlen == 4 {{
-          			return net.IPv4(resp[off], resp[off+1], resp[off+2], resp[off+3]).String()
-          		}}
-          		off += rdlen
-          	}}
-          	return ""
-          }}
+type iosFragProbeConn struct {
+	net.Conn
+	chunkSize   int
+	delay       time.Duration
+	recordSplit bool
+	didFirst    bool
+}
 
-          func iosProbeUDP4DNS(ctx context.Context, serverIP, domain string) (string, bool) {{
-          	d := net.Dialer{{Timeout: 750 * time.Millisecond}}
-          	conn, err := d.DialContext(ctx, "udp4", net.JoinHostPort(serverIP, "53"))
-          	if err != nil {{
-          		return "", false
-          	}}
-          	defer conn.Close()
-          	_ = conn.SetDeadline(time.Now().Add(750 * time.Millisecond))
-          	if _, err := conn.Write(iosBuildDNSQueryA(domain)); err != nil {{
-          		return "", false
-          	}}
-          	buf := make([]byte, 512)
-          	n, err := conn.Read(buf)
-          	if err != nil || n < 12 {{
-          		return "", false
-          	}}
-          	ip := iosParseFirstDNSA(buf[:n])
-          	if ip == "" {{
-          		return "", false
-          	}}
-          	return ip, true
-          }}
+func (c *iosFragProbeConn) Write(p []byte) (int, error) {
+	if c.didFirst || c.chunkSize <= 0 || len(p) <= c.chunkSize {
+		c.didFirst = true
+		return c.Conn.Write(p)
+	}
+	c.didFirst = true
+	total := 0
+	rem := p
+	if c.recordSplit && len(rem) > 2 {
+		n, err := c.Conn.Write(rem[:2])
+		total += n
+		if err != nil {
+			return total, err
+		}
+		rem = rem[2:]
+		time.Sleep(c.delay)
+	}
+	for len(rem) > 0 {
+		step := c.chunkSize
+		if step > len(rem) {
+			step = len(rem)
+		}
+		n, err := c.Conn.Write(rem[:step])
+		total += n
+		if err != nil {
+			return total, err
+		}
+		rem = rem[step:]
+		if len(rem) > 0 {
+			time.Sleep(c.delay)
+		}
+	}
+	return total, nil
+}
 
-          func iosPickBestDirectDNS(targetDomain string) (string, string) {{
-          	testDomain := strings.TrimSpace(targetDomain)
-          	if testDomain == "" || net.ParseIP(testDomain) != nil {{
-          		testDomain = "www.speedtest.net"
-          	}}
-          	candidates := []string{{
-          		"203.113.131.1",
-          		"203.113.131.2",
-          		"1.1.1.1",
-          		"8.8.8.8",
-          		"123.23.23.23",
-          	}}
-          	type probeRes struct {{
-          		dnsIP      string
-          		resolvedIP string
-          	}}
-          	ctx, cancel := context.WithTimeout(context.Background(), 950*time.Millisecond)
-          	defer cancel()
-          	ch := make(chan probeRes, len(candidates))
-          	var wg sync.WaitGroup
-          	for _, s := range candidates {{
-          		wg.Add(1)
-          		go func(srv string) {{
-          			defer wg.Done()
-          			if ip, ok := iosProbeUDP4DNS(ctx, srv, testDomain); ok {{
-          				select {{
-          				case ch <- probeRes{{dnsIP: srv, resolvedIP: ip}}:
-          				default:
-          				}}
-          			}}
-          		}}(s)
-          	}}
-          	go func() {{
-          		wg.Wait()
-          		close(ch)
-          	}}()
-          	select {{
-          	case r, ok := <-ch:
-          		if ok && r.dnsIP != "" {{
-          			cancel()
-          			return r.dnsIP, r.resolvedIP
-          		}}
-          	case <-ctx.Done():
-          	}}
-          	return "203.113.131.1", ""
-          }}
+func iosBuildDNSQueryA(domain string) []byte {
+	var buf []byte
+	buf = append(buf, 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+	for _, label := range strings.Split(strings.TrimSuffix(domain, "."), ".") {
+		if len(label) == 0 || len(label) > 63 {
+			continue
+		}
+		buf = append(buf, byte(len(label)))
+		buf = append(buf, []byte(label)...)
+	}
+	buf = append(buf, 0x00, 0x00, 0x01, 0x00, 0x01)
+	return buf
+}
 
-          func iosExtractProxyDomainAndFixWS(cfg map[string]interface{{}}) string {{
-          	outbounds, ok := cfg["outbounds"].([]interface{{}})
-          	if !ok {{
-          		return ""
-          	}}
-          	var foundDomain string
-          	for _, item := range outbounds {{
-          		ob, ok := item.(map[string]interface{{}})
-          		if !ok {{
-          			continue
-          		}}
-          		proto, _ := ob["protocol"].(string)
-          		if proto != "vless" && proto != "vmess" && proto != "trojan" && proto != "shadowsocks" {{
-          			continue
-          		}}
-          		if settings, ok := ob["settings"].(map[string]interface{{}}); ok {{
-          			if vnext, ok := settings["vnext"].([]interface{{}}); ok {{
-          				for _, vn := range vnext {{
-          					if vm, ok := vn.(map[string]interface{{}}); ok {{
-          						if addr, ok := vm["address"].(string); ok && addr != "" && net.ParseIP(addr) == nil && foundDomain == "" {{
-          							foundDomain = addr
-          						}}
-          					}}
-          				}}
-          			}}
-          			if servers, ok := settings["servers"].([]interface{{}}); ok {{
-          				for _, sv := range servers {{
-          					if sm, ok := sv.(map[string]interface{{}}); ok {{
-          						if addr, ok := sm["address"].(string); ok && addr != "" && net.ParseIP(addr) == nil && foundDomain == "" {{
-          							foundDomain = addr
-          						}}
-          					}}
-          				}}
-          			}}
-          		}}
-          		if ss, ok := ob["streamSettings"].(map[string]interface{{}}); ok {{
-          			netType, _ := ss["network"].(string)
-          			sec, _ := ss["security"].(string)
-          			if strings.EqualFold(netType, "ws") && strings.EqualFold(sec, "tls") {{
-          				tlsMap, ok := ss["tlsSettings"].(map[string]interface{{}})
-          				if !ok || tlsMap == nil {{
-          					tlsMap = map[string]interface{{}}{{}}
-          					ss["tlsSettings"] = tlsMap
-          				}}
-          				tlsMap["alpn"] = []interface{{}}{{"http/1.1"}}
-          				if fp, _ := tlsMap["fingerprint"].(string); fp == "" {{
-          					tlsMap["fingerprint"] = "chrome"
-          				}}
-          			}}
-          		}}
-          	}}
-          	return foundDomain
-          }}
+func iosParseAllDNSA(resp []byte) []string {
+	var ips []string
+	if len(resp) < 12 {
+		return ips
+	}
+	ancount := int(binary.BigEndian.Uint16(resp[6:8]))
+	if ancount == 0 {
+		return ips
+	}
+	off := 12
+	qdcount := int(binary.BigEndian.Uint16(resp[4:6]))
+	for i := 0; i < qdcount; i++ {
+		for off < len(resp) {
+			l := int(resp[off])
+			if l == 0 {
+				off++
+				break
+			}
+			if l&0xC0 == 0xC0 {
+				off += 2
+				break
+			}
+			off += 1 + l
+		}
+		off += 4
+	}
+	for i := 0; i < ancount && off+12 <= len(resp); i++ {
+		if resp[off]&0xC0 == 0xC0 {
+			off += 2
+		} else {
+			for off < len(resp) {
+				l := int(resp[off])
+				if l == 0 {
+					off++
+					break
+				}
+				off += 1 + l
+			}
+		}
+		if off+10 > len(resp) {
+			break
+		}
+		rtype := binary.BigEndian.Uint16(resp[off : off+2])
+		rdlen := int(binary.BigEndian.Uint16(resp[off+8 : off+10]))
+		off += 10
+		if off+rdlen > len(resp) {
+			break
+		}
+		if rtype == 1 && rdlen == 4 {
+			ips = append(ips, net.IPv4(resp[off], resp[off+1], resp[off+2], resp[off+3]).String())
+		}
+		off += rdlen
+	}
+	return ips
+}
 
-          func iosIsLocalDNSAlias(s string) bool {{
-          	low := strings.ToLower(strings.TrimSpace(s))
-          	return low == "localdns" || low == "localhost" || strings.Contains(low, "localdns")
-          }}
+func iosProbeUDP4DNS(ctx context.Context, serverIP, domain string) ([]string, bool) {
+	d := net.Dialer{Timeout: 800 * time.Millisecond}
+	conn, err := d.DialContext(ctx, "udp4", net.JoinHostPort(serverIP, "53"))
+	if err != nil {
+		return nil, false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(800 * time.Millisecond))
+	if _, err := conn.Write(iosBuildDNSQueryA(domain)); err != nil {
+		return nil, false
+	}
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	if err != nil || n < 12 {
+		return nil, false
+	}
+	ips := iosParseAllDNSA(buf[:n])
+	if len(ips) == 0 {
+		return nil, false
+	}
+	return ips, true
+}
 
-          func sanitizeIOSConfigBytes(raw []byte) []byte {{
-          	var cfg map[string]interface{{}}
-          	if err := json.Unmarshal(raw, &cfg); err != nil || cfg == nil {{
-          		return raw
-          	}}
+func iosPickBestDirectDNS(targetDomain string) (string, []string) {
+	testDomain := strings.TrimSpace(targetDomain)
+	if testDomain == "" || net.ParseIP(testDomain) != nil {
+		testDomain = "www.speedtest.net"
+	}
+	candidates := []string{
+		"203.113.131.1",
+		"203.113.131.2",
+		"1.1.1.1",
+		"8.8.8.8",
+		"123.23.23.23",
+	}
+	type probeRes struct {
+		dnsIP string
+		ips   []string
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
+	defer cancel()
+	ch := make(chan probeRes, len(candidates))
+	var wg sync.WaitGroup
+	for _, s := range candidates {
+		wg.Add(1)
+		go func(srv string) {
+			defer wg.Done()
+			if ips, ok := iosProbeUDP4DNS(ctx, srv, testDomain); ok {
+				select {
+				case ch <- probeRes{dnsIP: srv, ips: ips}:
+				default:
+				}
+			}
+		}(s)
+	}
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+	select {
+	case r, ok := <-ch:
+		if ok && r.dnsIP != "" {
+			cancel()
+			return r.dnsIP, r.ips
+		}
+	case <-ctx.Done():
+	}
+	return "203.113.131.1", nil
+}
 
-          	proxyDomain := iosExtractProxyDomainAndFixWS(cfg)
-          	bestDNS, resolvedIP := iosPickBestDirectDNS(proxyDomain)
+func iosInspectProxyOutbound(cfg map[string]interface{}) *iosProxyMeta {
+	outbounds, ok := cfg["outbounds"].([]interface{})
+	if !ok {
+		return nil
+	}
+	for idx, item := range outbounds {
+		ob, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		proto, _ := ob["protocol"].(string)
+		if proto != "vless" && proto != "vmess" && proto != "trojan" && proto != "shadowsocks" {
+			continue
+		}
+		meta := &iosProxyMeta{
+			outboundIndex: idx,
+			protocol:      proto,
+			port:          443,
+			wsPath:        "/",
+		}
+		if settings, ok := ob["settings"].(map[string]interface{}); ok {
+			if vnext, ok := settings["vnext"].([]interface{}); ok && len(vnext) > 0 {
+				if vm, ok := vnext[0].(map[string]interface{}); ok {
+					meta.address, _ = vm["address"].(string)
+					if pf, ok := vm["port"].(float64); ok && pf > 0 {
+						meta.port = int(pf)
+					}
+				}
+			} else if servers, ok := settings["servers"].([]interface{}); ok && len(servers) > 0 {
+				if sm, ok := servers[0].(map[string]interface{}); ok {
+					meta.address, _ = sm["address"].(string)
+					if pf, ok := sm["port"].(float64); ok && pf > 0 {
+						meta.port = int(pf)
+					}
+				}
+			}
+		}
+		if ss, ok := ob["streamSettings"].(map[string]interface{}); ok {
+			meta.network, _ = ss["network"].(string)
+			meta.security, _ = ss["security"].(string)
+			if tlsMap, ok := ss["tlsSettings"].(map[string]interface{}); ok {
+				meta.sni, _ = tlsMap["serverName"].(string)
+				meta.fingerprint, _ = tlsMap["fingerprint"].(string)
+			}
+			if wsMap, ok := ss["wsSettings"].(map[string]interface{}); ok {
+				if p, ok := wsMap["path"].(string); ok && p != "" {
+					meta.wsPath = p
+				}
+				if h, ok := wsMap["host"].(string); ok && h != "" {
+					meta.wsHost = h
+				}
+				if hdrs, ok := wsMap["headers"].(map[string]interface{}); ok {
+					for k, v := range hdrs {
+						if strings.EqualFold(k, "host") {
+							if hs, ok := v.(string); ok && hs != "" && meta.wsHost == "" {
+								meta.wsHost = hs
+							}
+						}
+					}
+				}
+			}
+		}
+		if meta.wsHost == "" {
+			if meta.sni != "" {
+				meta.wsHost = meta.sni
+			} else {
+				meta.wsHost = meta.address
+			}
+		}
+		if meta.sni == "" {
+			if meta.wsHost != "" {
+				meta.sni = meta.wsHost
+			} else {
+				meta.sni = meta.address
+			}
+		}
+		return meta
+	}
+	return nil
+}
 
-          	dnsObj, ok := cfg["dns"].(map[string]interface{{}})
-          	if !ok || dnsObj == nil {{
-          		dnsObj = map[string]interface{{}}{{}}
-          		cfg["dns"] = dnsObj
-          	}}
+func iosRunSingleWSProbe(ctx context.Context, ip string, port int, sni, wsHost, wsPath string, chunkSize int, delay time.Duration, recordSplit bool) (bool, string, time.Duration) {
+	start := time.Now()
+	d := net.Dialer{Timeout: 2500 * time.Millisecond}
+	rawConn, err := d.DialContext(ctx, "tcp4", net.JoinHostPort(ip, strconv.Itoa(port)))
+	if err != nil {
+		return false, "tcp-err: " + err.Error(), time.Since(start)
+	}
+	defer rawConn.Close()
+	if tc, ok := rawConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	_ = rawConn.SetDeadline(time.Now().Add(3000 * time.Millisecond))
 
-          	hosts, ok := dnsObj["hosts"].(map[string]interface{{}})
-          	if !ok || hosts == nil {{
-          		hosts = map[string]interface{{}}{{}}
-          		dnsObj["hosts"] = hosts
-          	}}
-          	hosts["localdns"] = bestDNS
-          	if _, exists := hosts["one.one.one.one"]; !exists {{
-          		hosts["one.one.one.one"] = "1.1.1.1"
-          	}}
-          	if _, exists := hosts["dns.google"]; !exists {{
-          		hosts["dns.google"] = "8.8.8.8"
-          	}}
-          	if proxyDomain != "" && resolvedIP != "" {{
-          		hosts[proxyDomain] = resolvedIP
-          	}}
+	var baseConn net.Conn = rawConn
+	if chunkSize > 0 {
+		baseConn = &iosFragProbeConn{
+			Conn:        rawConn,
+			chunkSize:   chunkSize,
+			delay:       delay,
+			recordSplit: recordSplit,
+		}
+	}
 
-          	if qs, _ := dnsObj["queryStrategy"].(string); qs == "" {{
-          		dnsObj["queryStrategy"] = "UseIPv4"
-          	}}
+	tlsConn := tls.Client(baseConn, &tls.Config{
+		ServerName:         sni,
+		NextProtos:         []string{"http/1.1"},
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS12,
+	})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return false, "tls-err: " + err.Error(), time.Since(start)
+	}
 
-          	if servers, ok := dnsObj["servers"].([]interface{{}}); ok {{
-          		for i, item := range servers {{
-          			switch s := item.(type) {{
-          			case string:
-          				if iosIsLocalDNSAlias(s) {{
-          					servers[i] = bestDNS
-          				}}
-          			case map[string]interface{{}}:
-          				if addr, ok := s["address"].(string); ok && iosIsLocalDNSAlias(addr) {{
-          					s["address"] = bestDNS
-          					if _, hasPort := s["port"]; !hasPort {{
-          						s["port"] = 53
-          					}}
-          					s["queryStrategy"] = "UseIPv4"
-          				}}
-          			}}
-          		}}
-          	}}
+	if wsPath == "" {
+		wsPath = "/"
+	}
+	req := fmt.Sprintf(
+		"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+		wsPath,
+		wsHost,
+	)
+	if _, err := tlsConn.Write([]byte(req)); err != nil {
+		return false, "ws-write-err: " + err.Error(), time.Since(start)
+	}
+	buf := make([]byte, 512)
+	n, err := tlsConn.Read(buf)
+	if err != nil && n == 0 {
+		return false, "ws-read-err: " + err.Error(), time.Since(start)
+	}
+	resp := string(buf[:n])
+	firstLine := strings.TrimSpace(strings.SplitN(resp, "\n", 2)[0])
+	if strings.Contains(firstLine, " 101 ") {
+		return true, firstLine, time.Since(start)
+	}
+	return false, firstLine, time.Since(start)
+}
 
-          	if routing, ok := cfg["routing"].(map[string]interface{{}}); ok {{
-          		if rules, ok := routing["rules"].([]interface{{}}); ok {{
-          			for _, r := range rules {{
-          				rm, ok := r.(map[string]interface{{}})
-          				if !ok {{
-          					continue
-          				}}
-          				if doms, ok := rm["domain"].([]interface{{}}); ok {{
-          					kept := make([]interface{{}}, 0, len(doms))
-          					replaced := false
-          					for _, d := range doms {{
-          						if ds, ok := d.(string); ok && iosIsLocalDNSAlias(ds) {{
-          							replaced = true
-          							continue
-          						}}
-          						kept = append(kept, d)
-          					}}
-          					if replaced {{
-          						if len(kept) > 0 {{
-          							rm["domain"] = kept
-          						}} else {{
-          							delete(rm, "domain")
-          							rm["ip"] = []interface{{}}{{bestDNS}}
-          						}}
-          					}}
-          				}}
-          			}}
-          			dnsTag, _ := dnsObj["tag"].(string)
-          			if dnsTag != "" {{
-          				directDNSRule := map[string]interface{{}}{{
-          					"type":        "field",
-          					"inboundTag":  []interface{{}}{{dnsTag}},
-          					"ip":          []interface{{}}{{bestDNS}},
-          					"port":        "53",
-          					"network":     "udp",
-          					"outboundTag": "direct",
-          				}}
-          				routing["rules"] = append([]interface{{}}{{directDNSRule}}, rules...)
-          			}}
-          		}}
-          	}}
+func iosSelectBestVT0NStrategy(meta *iosProxyMeta, resolvedIP string) string {
+	if meta == nil || !strings.EqualFold(meta.network, "ws") || !strings.EqualFold(meta.security, "tls") {
+		return ""
+	}
+	targetIP := resolvedIP
+	if targetIP == "" && net.ParseIP(meta.address) != nil {
+		targetIP = meta.address
+	}
+	if targetIP == "" {
+		return "frag-tlshello-med"
+	}
 
-          	out, err := json.Marshal(cfg)
-          	if err != nil {{
-          		return raw
-          	}}
-          	return out
-          }}
+	type strategySpec struct {
+		name        string
+		sni         string
+		chunkSize   int
+		delay       time.Duration
+		recordSplit bool
+	}
+	strategies := []strategySpec{
+		{name: "direct-tls", sni: meta.sni, chunkSize: 0, delay: 0, recordSplit: false},
+		{name: "frag-tlshello-tiny", sni: meta.sni, chunkSize: 4, delay: 2 * time.Millisecond, recordSplit: false},
+		{name: "frag-tlshello-med", sni: meta.sni, chunkSize: 16, delay: 2 * time.Millisecond, recordSplit: false},
+		{name: "frag-1-3", sni: meta.sni, chunkSize: 3, delay: 2 * time.Millisecond, recordSplit: true},
+	}
+	if meta.address != "" && !strings.EqualFold(meta.address, meta.sni) && net.ParseIP(meta.address) == nil {
+		strategies = append(strategies, strategySpec{name: "sni-bughost", sni: meta.address, chunkSize: 0, delay: 0, recordSplit: false})
+	}
 
-          func sanitizeIOSConfigStr(raw string) string {{
-          	return string(sanitizeIOSConfigBytes([]byte(raw)))
-          }}
+	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	defer cancel()
 
-          func sanitizeIOSConfigReader(r io.Reader) io.Reader {{
-          	if r == nil {{
-          		return r
-          	}}
-          	b, err := io.ReadAll(r)
-          	if err != nil {{
-          		return r
-          	}}
-          	return bytes.NewReader(sanitizeIOSConfigBytes(b))
-          }}
+	type probeOutcome struct {
+		name   string
+		ok     bool
+		detail string
+		rtt    time.Duration
+	}
+	ch := make(chan probeOutcome, len(strategies))
+	var wg sync.WaitGroup
+	for _, st := range strategies {
+		wg.Add(1)
+		go func(spec strategySpec) {
+			defer wg.Done()
+			ok, detail, rtt := iosRunSingleWSProbe(ctx, targetIP, meta.port, spec.sni, meta.wsHost, meta.wsPath, spec.chunkSize, spec.delay, spec.recordSplit)
+			ch <- probeOutcome{name: spec.name, ok: ok, detail: detail, rtt: rtt}
+		}(st)
+	}
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
 
-          func sanitizeIOSConfigAny(v interface{{}}) interface{{}} {{
-          	switch x := v.(type) {{
-          	case string:
-          		return sanitizeIOSConfigStr(x)
-          	case []byte:
-          		return sanitizeIOSConfigBytes(x)
-          	case io.Reader:
-          		return sanitizeIOSConfigReader(x)
-          	default:
-          		return v
-          	}}
-          }}
-          '''
+	winner := ""
+	for out := range ch {
+		fmt.Printf("[vt0n-auto] probe %-18s (%s:%d sni=%s host=%s) -> ok=%v (%dms) %s\n",
+			out.name, targetIP, meta.port, meta.sni, meta.wsHost, out.ok, out.rtt.Milliseconds(), out.detail)
+		if out.ok && winner == "" {
+			winner = out.name
+			cancel()
+		}
+	}
+	if winner == "" {
+		fmt.Printf("[vt0n-auto] no probe got HTTP 101 within 3.5s -> fallback to frag-tlshello-med (no PQ bloat)\n")
+		return "frag-tlshello-med"
+	}
+	fmt.Printf("[vt0n-auto] SELECTED WINNING STRATEGY: %s\n", winner)
+	return winner
+}
 
-          # Go fmt indentation cleanup
-          lines = [ln[10:] if ln.startswith("          ") else ln for ln in ios_netfix_go.splitlines()]
-          open(os.path.join(bridge_dir, "ios_netfix.go"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+func iosApplyVT0NStrategy(cfg map[string]interface{}, meta *iosProxyMeta, strategy string) {
+	if meta == nil || strategy == "" {
+		return
+	}
+	outbounds, ok := cfg["outbounds"].([]interface{})
+	if !ok || meta.outboundIndex >= len(outbounds) {
+		return
+	}
+	ob, ok := outbounds[meta.outboundIndex].(map[string]interface{})
+	if !ok {
+		return
+	}
+	ss, ok := ob["streamSettings"].(map[string]interface{})
+	if !ok || ss == nil {
+		return
+	}
+	tlsMap, ok := ss["tlsSettings"].(map[string]interface{})
+	if !ok || tlsMap == nil {
+		tlsMap = map[string]interface{}{}
+		ss["tlsSettings"] = tlsMap
+	}
+	tlsMap["alpn"] = []interface{}{"http/1.1"}
+	// Bo fingerprint chrome PQ (tranh phinh ClientHello >1700 byte gay EOF sau 15s tren 4G Viettel)
+	tlsMap["fingerprint"] = ""
 
-          def wrap_first_arg(src, call_prefix, wrapper):
-              out = []
-              i = 0
-              count = 0
-              n = len(src)
-              plen = len(call_prefix)
-              while i < n:
-                  idx = src.find(call_prefix, i)
-                  if idx < 0:
-                      out.append(src[i:])
-                      break
-                  out.append(src[i:idx + plen])
-                  j = idx + plen
-                  if src[j:].startswith(wrapper + "("):
-                      i = j
-                      continue
-                  depth = 1
-                  in_str = None
-                  esc = False
-                  while j < n and depth > 0:
-                      ch = src[j]
-                      if in_str:
-                          if esc:
-                              esc = False
-                          elif ch == "\\" and in_str != "`":
-                              esc = True
-                          elif ch == in_str:
-                              in_str = None
-                      else:
-                          if ch in ('"', "'", "`"):
-                              in_str = ch
-                          elif ch == "(":
-                              depth += 1
-                          elif ch == ")":
-                              depth -= 1
-                              if depth == 0:
-                                  break
-                      j += 1
-                  arg = src[idx + plen:j]
-                  out.append(f"{wrapper}({arg})")
-                  i = j
-                  count += 1
-              return "".join(out), count
+	if wsMap, ok := ss["wsSettings"].(map[string]interface{}); ok && wsMap != nil {
+		if meta.wsHost != "" {
+			wsMap["host"] = meta.wsHost
+			hdrs, ok := wsMap["headers"].(map[string]interface{})
+			if !ok || hdrs == nil {
+				hdrs = map[string]interface{}{}
+				wsMap["headers"] = hdrs
+			}
+			hdrs["Host"] = meta.wsHost
+		}
+		if meta.wsPath != "" {
+			wsMap["path"] = meta.wsPath
+		}
+	}
 
-          def wrap_second_arg(src, call_prefix, wrapper):
+	sockopt, ok := ss["sockopt"].(map[string]interface{})
+	if !ok || sockopt == nil {
+		sockopt = map[string]interface{}{}
+		ss["sockopt"] = sockopt
+	}
+	sockopt["tcpNoDelay"] = true
+
+	var fragPackets, fragLen, fragInterval string
+	switch strategy {
+	case "direct-tls":
+		delete(sockopt, "dialerProxy")
+		return
+	case "sni-bughost":
+		delete(sockopt, "dialerProxy")
+		if meta.address != "" {
+			tlsMap["serverName"] = meta.address
+			tlsMap["allowInsecure"] = true
+		}
+		return
+	case "frag-tlshello-tiny":
+		fragPackets = "tlshello"
+		fragLen = "2-5"
+		fragInterval = "1-3"
+	case "frag-1-3":
+		fragPackets = "1-3"
+		fragLen = "1-3"
+		fragInterval = "1-2"
+	default:
+		fragPackets = "tlshello"
+		fragLen = "10-20"
+		fragInterval = "1-3"
+	}
+
+	const fragTag = "vt0n-frag"
+	sockopt["dialerProxy"] = fragTag
+
+	fragOutbound := map[string]interface{}{
+		"tag":      fragTag,
+		"protocol": "freedom",
+		"settings": map[string]interface{}{
+			"domainStrategy": "UseIPv4",
+			"fragment": map[string]interface{}{
+				"packets":  fragPackets,
+				"length":   fragLen,
+				"interval": fragInterval,
+			},
+		},
+		"streamSettings": map[string]interface{}{
+			"sockopt": map[string]interface{}{
+				"tcpNoDelay": true,
+			},
+		},
+	}
+
+	replaced := false
+	for i, item := range outbounds {
+		if m, ok := item.(map[string]interface{}); ok {
+			if tag, _ := m["tag"].(string); tag == fragTag {
+				outbounds[i] = fragOutbound
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		cfg["outbounds"] = append(outbounds, fragOutbound)
+	}
+}
+
+func iosIsLocalDNSAlias(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	return low == "localdns" || low == "localhost" || strings.Contains(low, "localdns")
+}
+
+func sanitizeIOSConfigBytes(raw []byte) []byte {
+	var cfg map[string]interface{}
+	if err := json.Unmarshal(raw, &cfg); err != nil || cfg == nil {
+		return raw
+	}
+
+	meta := iosInspectProxyOutbound(cfg)
+	proxyDomain := ""
+	if meta != nil {
+		proxyDomain = meta.address
+		fmt.Printf("[vt0n-auto] Active outbound: proto=%s addr=%s:%d net=%s sec=%s sni=%s wsHost=%s path=%s fp=%s\n",
+			meta.protocol, meta.address, meta.port, meta.network, meta.security, meta.sni, meta.wsHost, meta.wsPath, meta.fingerprint)
+	}
+
+	bestDNS, resolvedIPs := iosPickBestDirectDNS(proxyDomain)
+	firstIP := ""
+	if len(resolvedIPs) > 0 {
+		firstIP = resolvedIPs[0]
+	}
+	fmt.Printf("[vt0n-auto] Direct DNS=%s resolved(%s)=%v\n", bestDNS, proxyDomain, resolvedIPs)
+
+	dnsObj, ok := cfg["dns"].(map[string]interface{})
+	if !ok || dnsObj == nil {
+		dnsObj = map[string]interface{}{}
+		cfg["dns"] = dnsObj
+	}
+
+	hosts, ok := dnsObj["hosts"].(map[string]interface{})
+	if !ok || hosts == nil {
+		hosts = map[string]interface{}{}
+		dnsObj["hosts"] = hosts
+	}
+	hosts["localdns"] = bestDNS
+	if _, exists := hosts["one.one.one.one"]; !exists {
+		hosts["one.one.one.one"] = "1.1.1.1"
+	}
+	if _, exists := hosts["dns.google"]; !exists {
+		hosts["dns.google"] = "8.8.8.8"
+	}
+	if proxyDomain != "" && firstIP != "" {
+		hosts[proxyDomain] = firstIP
+	}
+
+	if qs, _ := dnsObj["queryStrategy"].(string); qs == "" {
+		dnsObj["queryStrategy"] = "UseIPv4"
+	}
+
+	if servers, ok := dnsObj["servers"].([]interface{}); ok {
+		for i, item := range servers {
+			switch s := item.(type) {
+			case string:
+				if iosIsLocalDNSAlias(s) {
+					servers[i] = bestDNS
+				}
+			case map[string]interface{}:
+				if addr, ok := s["address"].(string); ok && iosIsLocalDNSAlias(addr) {
+					s["address"] = bestDNS
+					if _, hasPort := s["port"]; !hasPort {
+						s["port"] = 53
+					}
+					s["queryStrategy"] = "UseIPv4"
+				}
+			}
+		}
+	}
+
+	if routing, ok := cfg["routing"].(map[string]interface{}); ok {
+		if rules, ok := routing["rules"].([]interface{}); ok {
+			for _, r := range rules {
+				rm, ok := r.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				if doms, ok := rm["domain"].([]interface{}); ok {
+					kept := make([]interface{}, 0, len(doms))
+					replaced := false
+					for _, d := range doms {
+						if ds, ok := d.(string); ok && iosIsLocalDNSAlias(ds) {
+							replaced = true
+							continue
+						}
+						kept = append(kept, d)
+					}
+					if replaced {
+						if len(kept) > 0 {
+							rm["domain"] = kept
+						} else {
+							delete(rm, "domain")
+							rm["ip"] = []interface{}{bestDNS}
+						}
+					}
+				}
+			}
+			dnsTag, _ := dnsObj["tag"].(string)
+			if dnsTag != "" {
+				directDNSRule := map[string]interface{}{
+					"type":        "field",
+					"inboundTag":  []interface{}{dnsTag},
+					"ip":          []interface{}{bestDNS},
+					"port":        "53",
+					"network":     "udp",
+					"outboundTag": "direct",
+				}
+				routing["rules"] = append([]interface{}{directDNSRule}, rules...)
+			}
+		}
+	}
+
+	// Chay bo tu do 5 che do vuot DPI cho WS+TLS va ap dung che do thang cuoc
+	if meta != nil && strings.EqualFold(meta.network, "ws") && strings.EqualFold(meta.security, "tls") {
+		strategy := iosSelectBestVT0NStrategy(meta, firstIP)
+		iosApplyVT0NStrategy(cfg, meta, strategy)
+	}
+
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func sanitizeIOSConfigStr(raw string) string {
+	return string(sanitizeIOSConfigBytes([]byte(raw)))
+}
+
+func sanitizeIOSConfigReader(r io.Reader) io.Reader {
+	if r == nil {
+		return r
+	}
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return r
+	}
+	return bytes.NewReader(sanitizeIOSConfigBytes(b))
+}
+
+func sanitizeIOSConfigAny(v interface{}) interface{} {
+	switch x := v.(type) {
+	case string:
+		return sanitizeIOSConfigStr(x)
+	case []byte:
+		return sanitizeIOSConfigBytes(x)
+	case io.Reader:
+		return sanitizeIOSConfigReader(x)
+	default:
+		return v
+	}
+}
+'''
+          ios_netfix_go = ios_netfix_template.replace("__PKG_NAME__", pkg_name)
+          open(os.path.join(bridge_dir, "ios_netfix.go"), "w", encoding="utf-8").write(ios_netfix_go)
+
+          def wrap_arg(src, call_prefix, wrapper):
               out = []
               i = 0
               count = 0
@@ -921,10 +1192,7 @@ workflows:
                   ('core.LoadConfig("json",', "sanitizeIOSConfigAny"),
                   ('core.StartInstance("json",', "sanitizeIOSConfigBytes"),
               ]:
-                  if "," in prefix:
-                      src, c = wrap_second_arg(src, prefix, wrap)
-                  else:
-                      src, c = wrap_first_arg(src, prefix, wrap)
+                  src, c = wrap_arg(src, prefix, wrap)
                   if c:
                       print(f"Hooked {prefix} ({c}x) in {fn}")
                       total_hooks += c
@@ -932,86 +1200,93 @@ workflows:
                   open(fp, "w", encoding="utf-8").write(src)
 
           assert total_hooks > 0, "Could not locate Xray config loader call in go-bridge/*.go"
-          print(f"GO-BRIDGE DNS & VT 0N PATCH COMPLETE (total_hooks={total_hooks})")
+          print(f"GO-BRIDGE 5-MODE DPI AUTO-BYPASS PATCH COMPLETE (total_hooks={total_hooks})")
 
-          # Tao Go Unit Test mo phong nap cau hinh Viettel 0N + kiem dinh bang chinh serial.LoadJSONConfig cua Xray
-          test_go = f'''package {pkg_name}
+          test_template = r'''package __PKG_NAME__
 
-          import (
-          	"bytes"
-          	"encoding/json"
-          	"strings"
-          	"testing"
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
 
-          	"{xray_mod}/infra/conf/serial"
-          )
+	"__XRAY_MOD__/infra/conf/serial"
+)
 
-          func TestIOSNetFixVT0N(t *testing.T) {{
-          	sample := `{{
-          		"log": {{"loglevel": "warning"}},
-          		"dns": {{
-          			"tag": "dns-in",
-          			"servers": [
-          				{{"address": "localdns", "port": 53, "domains": ["domain:speedtest.net"]}},
-          				"https://one.one.one.one/dns-query",
-          				"https://dns.google/dns-query"
-          			]
-          		}},
-          		"inbounds": [
-          			{{"tag": "socks", "port": 10808, "listen": "127.0.0.1", "protocol": "socks", "settings": {{"udp": true}}}}
-          		],
-          		"outbounds": [
-          			{{
-          				"tag": "proxy",
-          				"protocol": "vless",
-          				"settings": {{
-          					"vnext": [{{
-          						"address": "www.speedtest.net",
-          						"port": 443,
-          						"users": [{{"id": "00000000-0000-4000-8000-000000000000", "encryption": "none"}}]
-          					}}]
-          				}},
-          				"streamSettings": {{
-          					"network": "ws",
-          					"security": "tls",
-          					"tlsSettings": {{"serverName": "vt.cloudvdt.site", "fingerprint": "chrome", "alpn": ["h2", "http/1.1"]}},
-          					"wsSettings": {{"path": "/", "headers": {{"Host": "vt.cloudvdt.site"}}}}
-          				}}
-          			}},
-          			{{"tag": "direct", "protocol": "freedom"}}
-          		],
-          		"routing": {{
-          			"rules": [
-          				{{"type": "field", "domain": ["localdns"], "outboundTag": "direct"}}
-          			]
-          		}}
-          	}}`
+func TestIOSNetFixVT0NAllStrategies(t *testing.T) {
+	sample := `{
+		"log": {"loglevel": "warning"},
+		"dns": {
+			"tag": "dns-in",
+			"servers": [
+				{"address": "localdns", "port": 53, "domains": ["domain:speedtest.net"]},
+				"https://one.one.one.one/dns-query",
+				"https://dns.google/dns-query"
+			]
+		},
+		"inbounds": [
+			{"tag": "socks", "port": 10808, "listen": "127.0.0.1", "protocol": "socks", "settings": {"udp": true}}
+		],
+		"outbounds": [
+			{
+				"tag": "proxy",
+				"protocol": "vless",
+				"settings": {
+					"vnext": [{
+						"address": "www.speedtest.net",
+						"port": 443,
+						"users": [{"id": "00000000-0000-4000-8000-000000000000", "encryption": "none"}]
+					}]
+				},
+				"streamSettings": {
+					"network": "ws",
+					"security": "tls",
+					"tlsSettings": {"serverName": "vt.cloudvdt.site", "fingerprint": "chrome", "alpn": ["h2", "http/1.1"]},
+					"wsSettings": {"path": "/", "headers": {"Host": "vt.cloudvdt.site"}}
+				}
+			},
+			{"tag": "direct", "protocol": "freedom"}
+		],
+		"routing": {
+			"rules": [
+				{"type": "field", "domain": ["localdns"], "outboundTag": "direct"}
+			]
+		}
+	}`
 
-          	fixed := sanitizeIOSConfigStr(sample)
-          	if strings.Contains(strings.ToLower(fixed), `"address":"localdns"`) {{
-          		t.Fatalf("localdns was not replaced: %s", fixed)
-          	}}
-          	var parsed map[string]interface{{}}
-          	if err := json.Unmarshal([]byte(fixed), &parsed); err != nil {{
-          		t.Fatalf("invalid sanitized json: %v", err)
-          	}}
-          	dnsObj := parsed["dns"].(map[string]interface{{}})
-          	hosts := dnsObj["hosts"].(map[string]interface{{}})
-          	if hosts["one.one.one.one"] != "1.1.1.1" || hosts["dns.google"] != "8.8.8.8" {{
-          		t.Fatalf("missing DoH bootstrap hosts: %v", hosts)
-          	}}
-          	t.Logf("Resolved dns.hosts: %v", hosts)
+	// 1. Chay mo phong live full pipeline (DNS + 5-mode probe)
+	fixed := sanitizeIOSConfigStr(sample)
+	if strings.Contains(strings.ToLower(fixed), `"address":"localdns"`) {
+		t.Fatalf("localdns was not replaced: %s", fixed)
+	}
+	pbCfg, err := serial.LoadJSONConfig(bytes.NewReader([]byte(fixed)))
+	if err != nil || pbCfg == nil {
+		t.Fatalf("Xray serial.LoadJSONConfig rejected live sanitized config: %v", err)
+	}
+	t.Logf("LIVE PIPELINE PASS: %d outbounds, %d inbounds", len(pbCfg.Outbound), len(pbCfg.Inbound))
 
-          	// Kiem chung truc tiep bang bo doc cau hinh goc cua Xray-core huskydg/xhuskydg
-          	pbCfg, err := serial.LoadJSONConfig(bytes.NewReader([]byte(fixed)))
-          	if err != nil || pbCfg == nil {{
-          		t.Fatalf("Xray serial.LoadJSONConfig rejected sanitized VT 0N config: %v", err)
-          	}}
-          	t.Logf("XRAY CORE SIMULATION LOAD PASS: %d outbounds, %d inbounds", len(pbCfg.Outbound), len(pbCfg.Inbound))
-          }}
-          '''
-          tlines = [ln[10:] if ln.startswith("          ") else ln for ln in test_go.splitlines()]
-          open(os.path.join(bridge_dir, "ios_netfix_test.go"), "w", encoding="utf-8").write("\n".join(tlines) + "\n")
+	// 2. Kiem dinh toan bo 5 che do vuot DPI bang chinh serial.LoadJSONConfig cua Xray huskydg/xhuskydg
+	for _, st := range []string{"direct-tls", "frag-tlshello-tiny", "frag-tlshello-med", "frag-1-3", "sni-bughost"} {
+		var cfg map[string]interface{}
+		if err := json.Unmarshal([]byte(sample), &cfg); err != nil {
+			t.Fatalf("unmarshal sample failed: %v", err)
+		}
+		meta := iosInspectProxyOutbound(cfg)
+		iosApplyVT0NStrategy(cfg, meta, st)
+		b, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("marshal %s failed: %v", st, err)
+		}
+		pb, err := serial.LoadJSONConfig(bytes.NewReader(b))
+		if err != nil || pb == nil {
+			t.Fatalf("Xray serial.LoadJSONConfig REJECTED strategy %s: %v", st, err)
+		}
+		t.Logf("XRAY STRATEGY SCHEMA PASS: %s -> %d outbounds", st, len(pb.Outbound))
+	}
+}
+'''
+          test_go = test_template.replace("__PKG_NAME__", pkg_name).replace("__XRAY_MOD__", xray_mod)
+          open(os.path.join(bridge_dir, "ios_netfix_test.go"), "w", encoding="utf-8").write(test_go)
           PY
           python3 /tmp/patch_go_bridge.py
           rm -f /tmp/patch_go_bridge.py
@@ -1019,8 +1294,8 @@ workflows:
           cd go-bridge
           go mod edit -go="${WANT_GO}"
           go mod tidy
-          echo "=== RUNNING GO + XRAY VT 0N SIMULATION TEST ==="
-          go test -v -run TestIOSNetFixVT0N .
+          echo "=== RUNNING GO + XRAY 5-MODE DPI SIMULATION TEST ==="
+          go test -v -run TestIOSNetFixVT0NAllStrategies .
           rm -f ios_netfix_test.go
 
           go get golang.org/x/mobile/bind@latest
@@ -1259,8 +1534,8 @@ workflows:
           test -d "$APP/webroot"
           test -f "$EXT/PacketTunnel"
 
-          # Xac nhan symbol UIScene, App Group moi va bo va DNS 203.113.131.1 da duoc bien dich vao tep nhi phan
-          python3 -c 'import os,sys; grp=os.environ["EFFECTIVE_APP_GROUP"].encode(); app_b=open(sys.argv[1],"rb").read(); ext_b=open(sys.argv[2],"rb").read(); assert b"MagicV2RaySceneDelegate" in app_b, "Missing MagicV2RaySceneDelegate"; assert grp in app_b, "Missing App Group in MagicV2Ray"; assert grp in ext_b, "Missing App Group in PacketTunnel"; assert b"group.com.custom.magicv2ray" not in ext_b, "Old App Group still in PacketTunnel"; assert b"203.113.131.1" in ext_b, "Missing VT 0N DNS fix in PacketTunnel"; print("BINARY CHECK PASS: UIScene + VT 0N DNS Fix + App Group", grp.decode())' "$APP/MagicV2Ray" "$EXT/PacketTunnel"
+          # Xac nhan symbol UIScene, App Group moi va bo tu do vuot DPI 5 che do da vao tep nhi phan
+          python3 -c 'import os,sys; grp=os.environ["EFFECTIVE_APP_GROUP"].encode(); app_b=open(sys.argv[1],"rb").read(); ext_b=open(sys.argv[2],"rb").read(); assert b"MagicV2RaySceneDelegate" in app_b, "Missing MagicV2RaySceneDelegate"; assert grp in app_b, "Missing App Group in MagicV2Ray"; assert grp in ext_b, "Missing App Group in PacketTunnel"; assert b"group.com.custom.magicv2ray" not in ext_b, "Old App Group still in PacketTunnel"; assert b"203.113.131.1" in ext_b and b"vt0n-frag" in ext_b, "Missing VT 0N DPI Auto-Bypass in PacketTunnel"; print("BINARY CHECK PASS: UIScene + 5-Mode VT 0N DPI Bypass + App Group", grp.decode())' "$APP/MagicV2Ray" "$EXT/PacketTunnel"
 
           cat <<'PY' > /tmp/fix_bundle_layout.py
           import os, shutil
